@@ -225,7 +225,7 @@ class CameraMotion:
         if self.win is None or self.win.shape != g.shape:
             self.win = cv2.createHanningWindow((g.shape[1], g.shape[0]), cv2.CV_32F)
             self.prev = None
-        shift = (0.0, 0.0)
+        shift = None                       # None = сдвиг не удалось надёжно измерить
         if self.prev is not None:
             (sx, sy), resp = cv2.phaseCorrelate(self.prev, g, self.win)
             if resp > 0.05:
@@ -353,7 +353,9 @@ def main():
         img = np.ascontiguousarray(np.asarray(sct.grab(rect))[:, :, :3])
         h, w = img.shape[:2]
         hud = cfg["hud_top"]
-        cdx, cdy = cam.update(img, hud)          # сдвиг карты с прошлого кадра
+        cam_shift = cam.update(img, hud)          # сдвиг карты с прошлого кадра (или None)
+        cam_ok = cam_shift is not None
+        cdx, cdy = cam_shift if cam_ok else (0.0, 0.0)
         r = model.predict(img, imgsz=960, conf=cfg["conf"], device=0, verbose=False)[0]
 
         dets = []
@@ -406,14 +408,17 @@ def main():
         recent = [v for t_, v in hp_hist if now - t_ < 0.6]
         if len(recent) >= 2:
             hp = float(np.median(recent))
-            old = [v for t_, v in hp_hist if now - t_ > cfg["hp_burst_window"] - 0.3]
-            burst = bool(old) and max(old) - hp >= cfg["hp_burst_drop"]
+            # резкий урон: сравниваем медианы (было 2 с назад vs сейчас), одиночные выбросы не считаются
+            old = [v for t_, v in hp_hist if cfg["hp_burst_window"] - 0.6 < now - t_ <= cfg["hp_burst_window"]]
+            burst = len(old) >= 2 and float(np.median(old)) - hp >= cfg["hp_burst_drop"]
             if hp < cfg["hp_retreat"] or burst:
                 if now > retreat_until and match:
                     match["retreats"] += 1
                 retreat_until = max(retreat_until, now + cfg["retreat_min_time"])
             elif now < retreat_until and hp < cfg["hp_resume"]:
                 retreat_until = max(retreat_until, now + 0.5)   # продлеваем, пока не восстановимся
+            elif now < retreat_until and hp >= cfg["hp_resume"] and retreat_until - now < cfg["retreat_min_time"] - 1.0:
+                retreat_until = now                              # восстановились - снова в бой
         retreating = now < retreat_until
 
         # --- газ ---
@@ -571,9 +576,9 @@ def main():
 
             # --- застревание: по сдвигу карты, а не по позиции на экране ---
             moving = bool(move_keys(*move)) and active
-            motion.append((now, cdx, cdy, mx, my, moving))
+            motion.append((now, cdx, cdy, mx, my, moving, cam_ok))
             motion = [p for p in motion if now - p[0] < cfg["stuck_window"]]
-            if (len(motion) > 4 and all(p[5] for p in motion)
+            if (len(motion) > 4 and all(p[5] for p in motion) and sum(p[6] for p in motion) >= 0.8 * len(motion)
                     and now - motion[0][0] > cfg["stuck_window"] * 0.8 and now > unstuck_until):
                 cam_sum = (sum(p[1] for p in motion[1:]), sum(p[2] for p in motion[1:]))
                 me_shift = (motion[-1][3] - motion[0][3], motion[-1][4] - motion[0][4])
