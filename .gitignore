@@ -19,3 +19,4 @@ commander_log.jsonl
 config_history/
 debug/
 results.jsonl
+crash_log.txt
