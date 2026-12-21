@@ -245,7 +245,15 @@ def main():
                  'Reply: {"mode": "auto|aggressive|defensive|farm", "reason": "<short>"}')
             try:
                 t0 = time.time()
-                ans = ask_llm(cmd, key, q, img)
+                try:
+                    ans = ask_llm(cmd, key, q, img)
+                except Exception as e:
+                    if img is None:
+                        raise
+                    # модель без зрения (или сервер не принял картинку) - дальше только текст
+                    cmd["send_screenshot"] = False
+                    log({"event": "no_vision", "why": str(e)[:200]})
+                    ans = ask_llm(cmd, key, q, None)
                 mode = ans.get("mode")
                 log({"event": "battle_decision", "answer": ans, "latency_s": round(time.time() - t0, 2)})
                 if mode in MODES and mode != cfg.get("mode"):
