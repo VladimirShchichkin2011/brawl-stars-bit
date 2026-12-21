@@ -1,0 +1,21 @@
+{
+  "mode": "auto",
+  "conf": 0.4,
+  "hud_top": 0.13,
+  "attack_range": 0.22,
+  "chase_factor": 0.85,
+  "retreat_factor": 0.35,
+  "fire_every": 0.3,
+  "super_every": 1.0,
+  "super_range_factor": 0.75,
+  "gadget_every": 6.0,
+  "hyper_every": 3.0,
+  "wander_change": 2.5,
+  "gas_radius": 0.22,
+  "gas_danger": 0.11,
+  "gas_target_block": 0.04,
+  "stuck_window": 1.0,
+  "stuck_min_move": 0.02,
+  "self_enemy_dist": 0.035,
+  "preview_w": 640
+}

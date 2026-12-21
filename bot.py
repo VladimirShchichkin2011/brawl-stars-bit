@@ -1,14 +1,20 @@
-"""Первый играющий бот для Brawl Stars (Шелли, простые правила).
+"""Brawl Stars bot v2 (Шелли, правила + настройки из config.json).
 
-Видит игру через YOLO (models/bs_v1.pt), жмёт клавиши BlueStacks:
-  WASD - движение, Space - атака (автоприцел), E - супер, F - гаджет, Q - гиперзаряд.
+Видит игру через YOLO (models/bs_v1.pt) + цветовую маску ядовитого газа.
+Жмёт клавиши BlueStacks: WASD, Space - атака, E - супер, F - гаджет, Q - гиперзаряд.
 
-Безопасность:
-  * клавиши жмутся ТОЛЬКО когда окно BlueStacks активно (кликни на другое окно - бот замрёт);
-  * F8 - пауза / продолжить, F9 - выход.
+Что нового в v2:
+  * газ: маска по цвету, бот убегает от газа и не идёт к целям в газе;
+  * застревание определяется по сдвигу карты (камера следует за бойцом), а не по позиции на экране;
+  * враг, совпадающий с собой, отбрасывается;
+  * все числа - в config.json, файл перечитывается на лету (его будет править LLM-тактик);
+  * status.json (раз в секунду) и matches.jsonl (итог каждого матча) - данные для тактика.
+
+Безопасность: клавиши жмутся только когда окно BlueStacks активно. F8 - пауза, F9 - выход.
 """
 import ctypes
 import ctypes.wintypes as wt
+import json
 import math
 import os
 import random
@@ -24,23 +30,73 @@ from live_view import find_bluestacks, client_rect
 ROOT = os.path.dirname(os.path.abspath(__file__))
 MODEL = os.path.join(ROOT, "models", "bs_v1.pt")
 LOG = os.path.join(ROOT, "bot_log.txt")
+CFG_PATH = os.path.join(ROOT, "config.json")
+STATUS_PATH = os.path.join(ROOT, "status.json")
+MATCHES_PATH = os.path.join(ROOT, "matches.jsonl")
 
-# ---- настройки, которые будем подкручивать по результатам ----
-HUD_TOP = 0.13          # верх экрана - интерфейс
-CONF = 0.40
-ATTACK_RANGE = 0.22     # дальность атаки Шелли в долях ширины окна
-FIRE_EVERY = 0.30       # с
-SUPER_EVERY = 1.0
-GADGET_EVERY = 6.0
-HYPER_EVERY = 3.0
-WANDER_CHANGE = 2.5
-PREVIEW_W = 640
+DEFAULT_CFG = {
+    "mode": "auto",              # auto | aggressive | defensive | farm  (выбирает тактик)
+    "conf": 0.40,
+    "hud_top": 0.13,
+    "attack_range": 0.22,        # доли ширины окна
+    "chase_factor": 0.85,        # бежим к врагу, пока дальше attack_range*chase_factor
+    "retreat_factor": 0.35,      # отступаем, если ближе attack_range*retreat_factor
+    "fire_every": 0.30,
+    "super_every": 1.0,
+    "super_range_factor": 0.75,
+    "gadget_every": 6.0,
+    "hyper_every": 3.0,
+    "wander_change": 2.5,
+    "gas_radius": 0.22,          # газ ближе этого - учитываем при движении
+    "gas_danger": 0.11,          # газ ближе этого - бросаем всё и убегаем
+    "gas_target_block": 0.04,    # цель, у которой газ ближе этого, игнорируем
+    "stuck_window": 1.0,
+    "stuck_min_move": 0.02,
+    "self_enemy_dist": 0.035,
+    "preview_w": 640,
+}
+MODE_PRESETS = {
+    "aggressive": {"chase_factor": 0.6, "retreat_factor": 0.2},
+    "defensive": {"chase_factor": 1.0, "retreat_factor": 0.6},
+    "farm": {},
+    "auto": {},
+}
 
-# ---- клавиатура через SendInput со скан-кодами (BlueStacks их понимает) ----
+
+class Config:
+    def __init__(self):
+        self.mtime = 0
+        self.data = dict(DEFAULT_CFG)
+        if not os.path.exists(CFG_PATH):
+            with open(CFG_PATH, "w", encoding="utf-8") as f:
+                json.dump(DEFAULT_CFG, f, indent=2, ensure_ascii=False)
+        self.reload()
+
+    def reload(self):
+        try:
+            m = os.path.getmtime(CFG_PATH)
+            if m == self.mtime:
+                return False
+            with open(CFG_PATH, encoding="utf-8") as f:
+                new = json.load(f)
+            d = dict(DEFAULT_CFG)
+            d.update({k: v for k, v in new.items() if k in DEFAULT_CFG})
+            d.update(MODE_PRESETS.get(d["mode"], {}))
+            self.data, self.mtime = d, m
+            return True
+        except Exception as e:       # битый JSON от тактика не должен ронять бота
+            log(f"config.json не прочитан ({e}), оставляю прежние настройки")
+            self.mtime = os.path.getmtime(CFG_PATH) if os.path.exists(CFG_PATH) else 0
+            return False
+
+    def __getitem__(self, k):
+        return self.data[k]
+
+
+# ---------------- клавиатура (SendInput, скан-коды) ----------------
 user32 = ctypes.windll.user32
 SC = {"w": 0x11, "a": 0x1E, "s": 0x1F, "d": 0x20, "space": 0x39, "e": 0x12, "f": 0x21, "q": 0x10}
 VK_F8, VK_F9 = 0x77, 0x78
-KEYEVENTF_SCANCODE, KEYEVENTF_KEYUP = 0x0008, 0x0002
 
 
 class KEYBDINPUT(ctypes.Structure):
@@ -62,7 +118,7 @@ class INPUT(ctypes.Structure):
 
 
 def _send(scan, up):
-    flags = KEYEVENTF_SCANCODE | (KEYEVENTF_KEYUP if up else 0)
+    flags = 0x0008 | (0x0002 if up else 0)
     inp = INPUT(type=1, u=_U(ki=KEYBDINPUT(0, scan, flags, 0, None)))
     user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
 
@@ -70,6 +126,7 @@ def _send(scan, up):
 class Keys:
     def __init__(self):
         self.held = set()
+        self.taps = {"space": 0, "e": 0, "f": 0, "q": 0}
 
     def set_move(self, keys):
         for k in self.held - keys:
@@ -82,6 +139,7 @@ class Keys:
         _send(SC[k], False)
         time.sleep(0.04)
         _send(SC[k], True)
+        self.taps[k] += 1
 
     def release_all(self):
         self.set_move(set())
@@ -101,6 +159,47 @@ def log(msg):
         f.write(line + "\n")
 
 
+# ---------------- зрение: газ и движение камеры ----------------
+GAS_W = 320
+
+
+def gas_points(img, hud_top):
+    """Координаты пикселей газа (в масштабе полного кадра). Газ - светло-мятные облака."""
+    h, w = img.shape[:2]
+    gh = int(h * GAS_W / w)
+    small = cv2.resize(img, (GAS_W, gh), interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    m = cv2.inRange(hsv, (45, 65, 165), (63, 145, 240))
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    m[: int(gh * hud_top)] = 0
+    ys, xs = np.nonzero(m)
+    k = w / GAS_W
+    return xs.astype(np.float32) * k, ys.astype(np.float32) * k, m
+
+
+class CameraMotion:
+    """Сдвиг карты между кадрами (phase correlation). Камера держит бойца в центре,
+    поэтому реальное движение бойца ~ сдвиг карты + сдвиг бойца на экране."""
+    def __init__(self):
+        self.prev = None
+        self.win = None
+
+    def update(self, img, hud_top):
+        h, w = img.shape[:2]
+        g = cv2.cvtColor(img[int(h * hud_top):], cv2.COLOR_BGR2GRAY)
+        g = cv2.resize(g, (320, int(g.shape[0] * 320 / w))).astype(np.float32)
+        if self.win is None or self.win.shape != g.shape:
+            self.win = cv2.createHanningWindow((g.shape[1], g.shape[0]), cv2.CV_32F)
+            self.prev = None
+        shift = (0.0, 0.0)
+        if self.prev is not None:
+            (sx, sy), resp = cv2.phaseCorrelate(self.prev, g, self.win)
+            if resp > 0.05:
+                shift = (sx * w / 320, sy * w / 320)
+        self.prev = g
+        return shift
+
+
 def move_keys(dx, dy):
     n = math.hypot(dx, dy)
     if n < 1e-6:
@@ -118,27 +217,35 @@ def center(d):
     return (d[2] + d[4]) / 2, (d[3] + d[5]) / 2
 
 
+def norm(v):
+    n = math.hypot(*v)
+    return (v[0] / n, v[1] / n) if n > 1e-6 else (0.0, 0.0)
+
+
 def main():
     open(LOG, "w").close()
+    cfg = Config()
     hwnd, title = find_bluestacks()
     if hwnd is None:
         log("Не нашёл окно BlueStacks")
         return
-    log(f"Окно: {title}. Кликни по BlueStacks, чтобы бот начал. F8 - пауза, F9 - выход.")
+    log(f"Окно: {title}. Кликни по BlueStacks, чтобы бот начал. F8 - пауза, F9 - выход. Режим: {cfg['mode']}")
 
     model = YOLO(MODEL)
     names = model.names
     sct = mss.MSS() if hasattr(mss, "MSS") else mss.mss()
     keys = Keys()
+    cam = CameraMotion()
     cv2.namedWindow("bot", cv2.WINDOW_NORMAL)
     cv2.moveWindow("bot", 0, 0)
 
     paused = False
-    last = {"fire": 0, "super": 0, "gadget": 0, "hyper": 0, "status": 0, "wander": 0}
+    last = {"fire": 0, "super": 0, "gadget": 0, "hyper": 0, "status": 0, "wander": 0, "cfg": 0}
     wander_dir = (1.0, 0.0)
     unstuck_until, unstuck_dir = 0, (0.0, 0.0)
-    me_hist = []            # (t, x, y)
+    motion = []              # (t, cam_dx, cam_dy, me_x, me_y, moving)
     no_me_since = None
+    match = None             # статистика текущего матча
     frames, t_fps, fps = 0, time.time(), 0.0
 
     while True:
@@ -148,6 +255,11 @@ def main():
         if pressed_once(VK_F8):
             paused = not paused
             log("ПАУЗА" if paused else "ПРОДОЛЖАЮ")
+        now = time.time()
+        if now - last["cfg"] > 1.0:
+            last["cfg"] = now
+            if cfg.reload() and cfg.mtime:
+                log(f"config.json перечитан, режим: {cfg['mode']}")
 
         rect = client_rect(hwnd)
         if rect["width"] < 100:
@@ -156,106 +268,205 @@ def main():
             continue
         img = np.ascontiguousarray(np.asarray(sct.grab(rect))[:, :, :3])
         h, w = img.shape[:2]
-        r = model.predict(img, imgsz=960, conf=CONF, device=0, verbose=False)[0]
+        hud = cfg["hud_top"]
+        r = model.predict(img, imgsz=960, conf=cfg["conf"], device=0, verbose=False)[0]
 
         dets = []
         for b, c, s in zip(r.boxes.xyxy.cpu().numpy(), r.boxes.cls.cpu().numpy(), r.boxes.conf.cpu().numpy()):
             x1, y1, x2, y2 = map(float, b)
-            if (y1 + y2) / 2 < HUD_TOP * h:
+            if (y1 + y2) / 2 < hud * h:
                 continue
             dets.append((names[int(c)], float(s), x1, y1, x2, y2))
 
-        now = time.time()
         mes = sorted([d for d in dets if d[0] == "me"], key=lambda d: -d[1])
         enemies = [d for d in dets if d[0] == "enemy"]
         boxes = [d for d in dets if d[0] == "box"]
 
+        # --- кто я ---
+        fallback = (w / 2, h * 0.55)        # камера держит бойца примерно тут
         if mes:
             mx, my = center(mes[0])
             no_me_since = None
-            me_hist.append((now, mx, my))
         else:
-            mx, my = w / 2, h * 0.55       # камера держит игрока примерно в центре
-            no_me_since = no_me_since or now
-        me_hist = [p for p in me_hist if now - p[0] < 1.2]
+            # «враг» прямо в точке, где должен быть я, - скорее всего это я
+            near_c = [d for d in enemies if math.hypot(center(d)[0] - fallback[0], center(d)[1] - fallback[1]) / w < 0.06]
+            if near_c:
+                mx, my = center(near_c[0])
+                enemies = [d for d in enemies if d is not near_c[0]]
+                no_me_since = None
+            else:
+                mx, my = fallback
+                no_me_since = no_me_since or now
+        enemies = [d for d in enemies if math.hypot(center(d)[0] - mx, center(d)[1] - my) / w > cfg["self_enemy_dist"]]
+
+        # --- газ ---
+        gx, gy, gmask = gas_points(img, hud)
+        gas_min, gas_push = 9.9, (0.0, 0.0)
+        if len(gx):
+            dx, dy = mx - gx, my - gy
+            dist = np.hypot(dx, dy) / w
+            gas_min = float(dist.min())
+            near = dist < cfg["gas_radius"]
+            if near.any():
+                wgt = 1.0 / np.maximum(dist[near], 0.02) ** 2
+                gas_push = norm((float((dx[near] / (dist[near] * w) * wgt).sum()),
+                                 float((dy[near] / (dist[near] * w) * wgt).sum())))
+
+        def in_gas(x, y):
+            if not len(gx):
+                return False
+            return float((np.hypot(gx - x, gy - y) / w).min()) < cfg["gas_target_block"]
+
+        enemies_ok = [d for d in enemies if not in_gas(*center(d))]
+        boxes_ok = [d for d in boxes if not in_gas(*center(d))]
 
         in_battle = not (no_me_since and now - no_me_since > 3 and not enemies)
         active = user32.GetForegroundWindow() == hwnd and not paused and in_battle
 
+        # --- учёт матча ---
+        if in_battle and match is None:
+            match = {"start": now, "gas_time": 0.0, "fight_time": 0.0, "stuck": 0,
+                     "taps0": dict(keys.taps), "mode": cfg["mode"], "max_enemies": 0}
+            log("--- матч начался ---")
+        if match is not None and not in_battle and no_me_since and now - no_me_since > 8:
+            res = {"end": time.strftime("%Y-%m-%d %H:%M:%S"), "duration": round(now - match["start"], 1),
+                   "time_in_gas_danger": round(match["gas_time"], 1), "fight_time": round(match["fight_time"], 1),
+                   "stuck_events": match["stuck"], "max_enemies_seen": match["max_enemies"], "mode": match["mode"],
+                   "shots": keys.taps["space"] - match["taps0"]["space"],
+                   "supers": keys.taps["e"] - match["taps0"]["e"]}
+            with open(MATCHES_PATH, "a", encoding="utf-8") as f:
+                f.write(json.dumps(res, ensure_ascii=False) + "\n")
+            log(f"--- матч закончился: {res}")
+            match = None
+
+        # --- решение ---
+        R = cfg["attack_range"]
         state, target = "idle", None
         move = (0.0, 0.0)
         if in_battle:
-            if enemies:
-                tgt = min(enemies, key=lambda d: math.hypot(center(d)[0] - mx, center(d)[1] - my))
+            dt = 1.0 / max(fps, 1)
+            if match:
+                match["max_enemies"] = max(match["max_enemies"], len(enemies))
+            tgt_dist = None
+            if enemies_ok and cfg["mode"] != "farm" or (enemies_ok and not boxes_ok):
+                tgt = min(enemies_ok, key=lambda d: math.hypot(center(d)[0] - mx, center(d)[1] - my))
                 tx, ty = center(tgt)
                 dx, dy = tx - mx, ty - my
-                dist = math.hypot(dx, dy) / w
+                tgt_dist = math.hypot(dx, dy) / w
                 target = (tx, ty)
-                if dist > ATTACK_RANGE * 0.85:
+                if tgt_dist > R * cfg["chase_factor"]:
                     state, move = "chase", (dx, dy)
                 else:
-                    # в зоне атаки: двигаемся боком, чтобы уворачиваться
                     side = 1 if int(now) % 2 == 0 else -1
                     state, move = "fight", (-dy * side, dx * side)
-                    if dist < ATTACK_RANGE * 0.35:
-                        move = (-dx + move[0] * 0.5, -dy + move[1] * 0.5)   # слишком близко - отступаем
-                if active and dist < ATTACK_RANGE:
-                    if now - last["fire"] > FIRE_EVERY:
+                    if tgt_dist < R * cfg["retreat_factor"]:
+                        move = (-dx + move[0] * 0.5, -dy + move[1] * 0.5)
+                    if match:
+                        match["fight_time"] += dt
+                if active and tgt_dist < R:
+                    if now - last["fire"] > cfg["fire_every"]:
                         keys.tap("space"); last["fire"] = now
-                    if dist < ATTACK_RANGE * 0.75 and now - last["super"] > SUPER_EVERY:
+                    if tgt_dist < R * cfg["super_range_factor"] and now - last["super"] > cfg["super_every"]:
                         keys.tap("e"); last["super"] = now
-                    if now - last["hyper"] > HYPER_EVERY:
+                    if now - last["hyper"] > cfg["hyper_every"]:
                         keys.tap("q"); last["hyper"] = now
-                    if dist < ATTACK_RANGE * 0.5 and now - last["gadget"] > GADGET_EVERY:
+                    if tgt_dist < R * 0.5 and now - last["gadget"] > cfg["gadget_every"]:
                         keys.tap("f"); last["gadget"] = now
-                state += f" d={dist:.2f}"
-            elif boxes:
-                tgt = min(boxes, key=lambda d: math.hypot(center(d)[0] - mx, center(d)[1] - my))
+                state += f" d={tgt_dist:.2f}"
+            elif boxes_ok:
+                tgt = min(boxes_ok, key=lambda d: math.hypot(center(d)[0] - mx, center(d)[1] - my))
                 tx, ty = center(tgt)
                 dx, dy = tx - mx, ty - my
-                dist = math.hypot(dx, dy) / w
+                tgt_dist = math.hypot(dx, dy) / w
                 target = (tx, ty)
-                state = f"box d={dist:.2f}"
-                move = (dx, dy) if dist > ATTACK_RANGE * 0.5 else (0.0, 0.0)
-                if active and dist < ATTACK_RANGE and now - last["fire"] > FIRE_EVERY:
+                state = f"box d={tgt_dist:.2f}"
+                move = (dx, dy) if tgt_dist > R * 0.5 else (0.0, 0.0)
+                if active and tgt_dist < R and now - last["fire"] > cfg["fire_every"]:
                     keys.tap("space"); last["fire"] = now
             else:
-                if now - last["wander"] > WANDER_CHANGE:
+                if now - last["wander"] > cfg["wander_change"]:
                     a = random.uniform(0, 2 * math.pi)
                     wander_dir = (math.cos(a), math.sin(a))
                     last["wander"] = now
                 state, move = "wander", wander_dir
 
-            # застряли в стене: хотим двигаться, а позиция почти не меняется
-            if move != (0.0, 0.0) and len(me_hist) > 5 and now - me_hist[0][0] > 0.9:
-                shift = math.hypot(me_hist[-1][1] - me_hist[0][1], me_hist[-1][2] - me_hist[0][2]) / w
-                if shift < 0.01 and now > unstuck_until:
-                    a = random.uniform(0, 2 * math.pi)
-                    unstuck_dir, unstuck_until = (math.cos(a), math.sin(a)), now + 0.8
-                    me_hist.clear()
-            if now < unstuck_until:
+            # --- газ важнее всего ---
+            if gas_min < cfg["gas_danger"]:
+                state = f"ESCAPE GAS g={gas_min:.2f}"
+                move = gas_push
+                if match:
+                    match["gas_time"] += dt
+            elif gas_push != (0.0, 0.0) and move != (0.0, 0.0):
+                mv = norm(move)
+                dot = mv[0] * gas_push[0] + mv[1] * gas_push[1]
+                if dot < 0:      # хотим идти в сторону газа - убираем эту составляющую
+                    mv = (mv[0] - dot * gas_push[0], mv[1] - dot * gas_push[1])
+                move = (mv[0] + 0.6 * gas_push[0], mv[1] + 0.6 * gas_push[1])
+                state += " gas-aware"
+                if state.startswith("wander"):
+                    wander_dir = norm(move)
+
+            # --- застревание: по сдвигу карты, а не по позиции на экране ---
+            cdx, cdy = cam.update(img, hud)
+            moving = bool(move_keys(*move)) and active
+            motion.append((now, cdx, cdy, mx, my, moving))
+            motion = [p for p in motion if now - p[0] < cfg["stuck_window"]]
+            if (len(motion) > 4 and all(p[5] for p in motion)
+                    and now - motion[0][0] > cfg["stuck_window"] * 0.8 and now > unstuck_until):
+                cam_sum = (sum(p[1] for p in motion[1:]), sum(p[2] for p in motion[1:]))
+                me_shift = (motion[-1][3] - motion[0][3], motion[-1][4] - motion[0][4])
+                world = math.hypot(me_shift[0] - cam_sum[0], me_shift[1] - cam_sum[1]) / w
+                if world < cfg["stuck_min_move"]:
+                    a = math.atan2(move[1], move[0]) + random.choice([1, -1]) * random.uniform(1.2, 2.0)
+                    unstuck_dir, unstuck_until = (math.cos(a), math.sin(a)), now + 0.7
+                    motion.clear()
+                    if match:
+                        match["stuck"] += 1
+            if now < unstuck_until and not state.startswith("ESCAPE"):
                 move, state = unstuck_dir, state + " unstuck"
+        else:
+            cam.update(img, hud)
 
         keys.set_move(move_keys(*move) if active else set())
 
+        # --- статус ---
         frames += 1
         if now - t_fps >= 1:
             fps, frames, t_fps = frames / (now - t_fps), 0, now
         if now - last["status"] > 1.0:
             last["status"] = now
-            log(f"{'АКТИВЕН' if active else 'ждёт  '} {state:22s} враги={len(enemies)} ящики={len(boxes)} "
-                f"keys={''.join(sorted(keys.held)) or '-'} fps={fps:.0f}")
+            st = {"t": time.strftime("%H:%M:%S"), "active": active, "in_battle": in_battle, "mode": cfg["mode"],
+                  "state": state, "me_visible": bool(mes), "enemies": len(enemies), "enemies_reachable": len(enemies_ok),
+                  "boxes": len(boxes), "gas_nearest": round(gas_min, 3) if gas_min < 9 else None, "fps": round(fps, 1)}
+            try:
+                with open(STATUS_PATH + ".tmp", "w", encoding="utf-8") as f:
+                    json.dump(st, f, ensure_ascii=False)
+                os.replace(STATUS_PATH + ".tmp", STATUS_PATH)
+            except OSError:
+                pass
+            gas_txt = f"{gas_min:.2f}" if gas_min < 9 else "-"
+            log(f"{'АКТИВЕН' if active else 'ждёт  '} {state:30s} враги={len(enemies)} ящики={len(boxes)} "
+                f"газ={gas_txt} keys={''.join(sorted(keys.held)) or '-'} fps={fps:.0f}")
 
+        # --- картинка ---
         vis = img.copy()
+        if len(gx):
+            gm = cv2.resize(gmask, (w, h), interpolation=cv2.INTER_NEAREST)
+            vis[gm > 0] = (vis[gm > 0] * 0.4 + np.array([255, 0, 255]) * 0.6).astype(np.uint8)
         for cls, s, x1, y1, x2, y2 in dets:
             col = {"me": (80, 220, 80), "ally": (255, 200, 60), "enemy": (60, 60, 255), "box": (0, 200, 255)}[cls]
             cv2.rectangle(vis, (int(x1), int(y1)), (int(x2), int(y2)), col, 3)
-        cv2.circle(vis, (int(mx), int(my)), int(ATTACK_RANGE * w), (200, 200, 200), 2)
+        cv2.circle(vis, (int(mx), int(my)), int(R * w), (200, 200, 200), 2)
         if target:
             cv2.line(vis, (int(mx), int(my)), (int(target[0]), int(target[1])), (0, 255, 255), 3)
-        cv2.putText(vis, f"{'ACTIVE' if active else 'WAIT (click BlueStacks)' if not paused else 'PAUSED'}  "
-                         f"{state}  fps {fps:.0f}", (20, h - 30), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (255, 255, 255), 3)
-        cv2.imshow("bot", cv2.resize(vis, (PREVIEW_W, int(h * PREVIEW_W / w))))
+        if move != (0.0, 0.0):
+            mv = norm(move)
+            cv2.arrowedLine(vis, (int(mx), int(my)), (int(mx + mv[0] * 150), int(my + mv[1] * 150)), (255, 255, 0), 5)
+        label = "PAUSED" if paused else ("ACTIVE" if active else "WAIT (click BlueStacks)")
+        cv2.putText(vis, f"{label} [{cfg['mode']}] {state} fps {fps:.0f}", (20, h - 30),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.1, (255, 255, 255), 3)
+        pw = cfg["preview_w"]
+        cv2.imshow("bot", cv2.resize(vis, (pw, int(h * pw / w))))
         cv2.waitKey(1)
 
     keys.release_all()
