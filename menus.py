@@ -8,7 +8,9 @@
   * незнакомый экран дольше 12 с: кнопка «Назад» Android (закрывает окна/итоги), не больше 3 раз подряд.
 Каждое нажатие и каждый незнакомый экран сохраняются в debug/menus/ для проверки.
 """
+import json
 import os
+import re
 import threading
 import time
 
@@ -18,6 +20,7 @@ import numpy as np
 ROOT = os.path.dirname(os.path.abspath(__file__))
 TPL_DIR = os.path.join(ROOT, "templates")
 DBG_DIR = os.path.join(ROOT, "debug", "menus")
+RESULTS = os.path.join(ROOT, "results.jsonl")
 
 # имя: (файл шаблона, область поиска x1,y1,x2,y2 в координатах 1920x1080, куда нажимать)
 SCREENS = {
@@ -51,6 +54,10 @@ class MenuNavigator:
         self.last_unknown_save = 0
         self.stop = False
         self.save_shots = True       # False - вообще не сохранять снимки на диск
+        self.brawler_fn = lambda: None
+        self.place_done = True       # место за этот матч уже записано (сбрасывается, когда идёт бой)
+        self.ocr = None
+        self.ocr_failed = False
         self.same = 0
         self.prev_tapped = None
         os.makedirs(DBG_DIR, exist_ok=True)
@@ -125,6 +132,8 @@ class MenuNavigator:
         screen, score = self.classify(img)
         now = time.time()
         self.screen, self.screen_t = screen, now
+        if not self.place_done and screen in (None, "play_again", "result_exit"):
+            self.read_place(img)
         if screen is None and not self.battle_fn() and now - self.last_unknown_save > 15:
             self.last_unknown_save = now          # незнакомые экраны вне боя - на проверку
             if len(os.listdir(DBG_DIR)) < 200:
@@ -153,6 +162,38 @@ class MenuNavigator:
         return screen
 
 
+    # ---------- место в матче (OCR заголовка «Место: N» на экране итогов) ----------
+    def read_place(self, img):
+        if self.ocr is None and not self.ocr_failed:
+            try:
+                from rapidocr_onnxruntime import RapidOCR
+                self.ocr = RapidOCR()
+            except Exception as e:
+                self.ocr_failed = True
+                self.log(f"OCR недоступен ({e}) - место в матче не записывается")
+        if self.ocr is None:
+            return
+        head = cv2.resize(img[0:170, 0:760], None, fx=1.5, fy=1.5)
+        try:
+            res, _ = self.ocr(head)
+        except Exception:
+            return
+        text = " ".join(r[1] for r in (res or []))
+        mt = re.search(r"[TТ][OО0]\s*[:;.]?\s*(\d{1,2})", text)
+        if not mt:
+            return
+        place = int(mt.group(1))
+        if not 1 <= place <= 10:
+            return
+        self.place_done = True
+        rec = {"t": time.strftime("%Y-%m-%d %H:%M:%S"), "place": place, "brawler": self.brawler_fn()}
+        with open(RESULTS, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        allr = [json.loads(l) for l in open(RESULTS, encoding="utf-8") if l.strip()]
+        top4 = sum(r["place"] <= 4 for r in allr) / len(allr)
+        wins = sum(r["place"] == 1 for r in allr)
+        self.log(f"МЕСТО: {place}  (всего {len(allr)} матчей: 1-х мест {wins}, топ-4 {top4:.0%})")
+
     # ---------- фоновый поток: ADB медленный, бой не должен его ждать ----------
     def run_forever(self, enabled_fn):
         def loop():
@@ -161,6 +202,8 @@ class MenuNavigator:
                     if enabled_fn():
                         self.step()
                     else:
+                        if self.battle_fn():
+                            self.place_done = False  # идёт бой - после него снова прочитаем место
                         img = self.screenshot()      # всё равно следим за экраном - для блокировки клавиш
                         if img is not None:
                             self.screen, self.screen_t = self.classify(img)[0], time.time()

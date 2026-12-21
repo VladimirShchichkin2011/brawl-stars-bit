@@ -1,4 +1,4 @@
-"""Brawl Stars bot v4.3 (Эль Примо / Шелли, правила + настройки из config.json).
+"""Brawl Stars bot v5 (Эль Примо / Шелли, правила + настройки из config.json).
 
 Видит игру через YOLO (models/bs_v1.pt) + цветовую маску ядовитого газа.
 Жмёт клавиши BlueStacks: WASD, Space - атака, E - супер, F - гаджет, Q - гиперзаряд.
@@ -10,6 +10,9 @@
   * все числа - в config.json, файл перечитывается на лету (его будет править LLM-тактик);
   * status.json (раз в секунду) и matches.jsonl (итог каждого матча) - данные для тактика.
 
+v5: видит преграды (obstacles.py: цвет пола вокруг ног -> маска стен), обходит их по картинке,
+не стреляет сквозь стены; дуэль - один враг и у него меньше здоровья, чем у нас -> добиваем, а не бежим;
+место в матче читается с экрана итогов (OCR) -> results.jsonl, процент побед - stats.bat.
 v4.3: после гибели сам жмёт «Выйти»; снимки для отладки хранятся только за последний матч
 (config "debug_shots": "last_match" | "off" | "keep"), старые удаляются автоматически.
 v4.2: (1) обход препятствий «вдоль стены» с памятью тупиков вместо случайных рывков;
@@ -41,6 +44,7 @@ from ultralytics import YOLO
 
 from live_view import find_bluestacks, client_rect
 from menus import MenuNavigator
+from obstacles import ObstacleMap
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 MODEL = os.path.join(ROOT, "models", "bs_v1.pt")
@@ -457,6 +461,7 @@ def main():
     nav = MenuNavigator(log) if cfg["auto_menus"] else None
     if nav:
         nav.save_shots = cfg["debug_shots"] != "off"
+        nav.brawler_fn = lambda: cfg["brawler"]
     last_any_det = time.time()
     matches_done = 0
     me_seen = []             # (t, виден ли свой боец)
@@ -467,6 +472,7 @@ def main():
     last = {"fire": 0, "super": 0, "gadget": 0, "hyper": 0, "status": 0, "wander": 0, "cfg": 0}
     wander_dir = (1.0, 0.0)
     steer = Steer()
+    om = ObstacleMap()
     prev_me = None
     enemy_tracks = []        # [x, y, t, [(t, hp)]] - здоровье врагов, сглаженное по кадрам
     motion = []              # (t, cam_dx, cam_dy, me_x, me_y, moving)
@@ -609,6 +615,20 @@ def main():
                     return float(np.median([v for _, v in t_[3]]))
             return None
 
+        # --- дуэль: враг один и у него меньше здоровья, чем у нас -> не бежим, добиваем ---
+        duel = False
+        if retreating and len(enemies) == 1 and hp is not None:
+            e1 = enemy_hp(enemies[0])
+            if e1 is not None and e1 < hp:
+                retreating, duel = False, True
+
+        # --- преграды: где пол, где стены (по цвету пола вокруг ног) ---
+        if mes:
+            feet = (mx, mes[0][5] - 0.15 * (mes[0][5] - mes[0][3]))
+        else:
+            feet = (mx, my)
+        om.update(img, feet, [d[2:6] for d in dets], now, hud)
+
         # --- газ ---
         gx, gy, gmask = gas_points(img, hud, (mx, my), cfg["gas_self_excl"], cfg["gas_min_blob"])
         gas_min, gas_push = 9.9, (0.0, 0.0)
@@ -732,9 +752,14 @@ def main():
                         move = (-dx + move[0] * 0.5, -dy + move[1] * 0.5)
                     if match:
                         match["fight_time"] += dt
+                if state == "fight" and tgt_dist > 0.08 and not om.los(feet, (tx, ty)):
+                    state, move = "fight-обход", (dx, dy)      # цель за стеной: идём к ней в обход
                 tgt_ok = tgt in enemies_conf
                 if active and tgt_ok and not retreating:
-                    if tgt_dist < R and now - last["fire"] > cfg["fire_every"]:
+                    los_ok = tgt_dist < 0.08 or om.los(feet, (tx, ty))
+                    if not los_ok:
+                        state += " за-стеной"
+                    if tgt_dist < R and los_ok and now - last["fire"] > cfg["fire_every"]:
                         keys.tap("space")
                         last["fire"] = now
                     # супер по здоровью цели
@@ -746,7 +771,8 @@ def main():
                             use_super = in_reach and (ehp <= cfg["super_finish_hp"] or
                                                       (ehp <= cfg["super_engage_hp"] and (hp is None or hp >= 0.5)))
                     else:              # мощный выстрел: не тратим на того, кого добьёт обычная атака
-                        use_super = tgt_dist <= cfg["super_max"] and (ehp is None or ehp >= cfg["blast_min_hp"])
+                        use_super = (tgt_dist <= cfg["super_max"] and (ehp is None or ehp >= cfg["blast_min_hp"])
+                                     and (tgt_dist < 0.08 or om.los(feet, (tx, ty))))
                     if use_super and now - last["super"] > cfg["super_every"]:
                         if now - last["hyper"] > cfg["hyper_every"]:
                             keys.tap("q"); last["hyper"] = now        # гиперзаряд - вместе с супером
@@ -788,6 +814,8 @@ def main():
                     state, move = f"pickup d={pd:.2f}", (pickup[0] - mx, pickup[1] - my)
                     target = (pickup[0], pickup[1])
 
+            if duel:
+                state = "DUEL " + state
             # --- мало здоровья / резкий урон: не атакуем, уходим от врагов ---
             if retreating:
                 if match and hp is not None:
@@ -836,7 +864,14 @@ def main():
                     motion.clear()
                     if match:
                         match["stuck"] += 1
-            # курс с учётом обхода препятствий
+            # обход ВИДИМЫХ преград по картинке
+            if move != (0.0, 0.0):
+                gdist = math.hypot(target[0] - mx, target[1] - my) / w if target else 0.2
+                vang, detour = om.heading(feet, math.atan2(move[1], move[0]), gdist)
+                if detour:
+                    move = (math.cos(vang), math.sin(vang))
+                    state += " вид-обход"
+            # курс с учётом обхода препятствий (если всё же упёрлись в то, чего не увидели)
             if move != (0.0, 0.0):
                 ang = steer.heading(math.atan2(move[1], move[0]), w, now)
                 move = (math.cos(ang), math.sin(ang))
@@ -854,7 +889,7 @@ def main():
             st = {"t": time.strftime("%H:%M:%S"), "active": active, "in_battle": in_battle, "mode": cfg["mode"],
                   "state": state, "me_visible": bool(mes), "enemies": len(enemies), "enemies_reachable": len(enemies_ok),
                   "boxes": len(boxes), "hp": round(hp, 2) if hp is not None else None,
-                  "retreating": retreating, "gas_nearest": round(gas_min, 3) if gas_min < 9 else None, "fps": round(fps, 1)}
+                  "retreating": retreating, "duel": duel, "walls_known": om.walk is not None, "gas_nearest": round(gas_min, 3) if gas_min < 9 else None, "fps": round(fps, 1)}
             try:
                 with open(STATUS_PATH + ".tmp", "w", encoding="utf-8") as f:
                     json.dump(st, f, ensure_ascii=False)
@@ -870,6 +905,7 @@ def main():
         pw = cfg["preview_w"]
         k = pw / w
         vis = cv2.resize(img, (pw, int(h * k)), interpolation=cv2.INTER_AREA)
+        om.overlay(vis)
         if len(gx):
             gm = cv2.resize(gmask, (vis.shape[1], vis.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
             vis[gm] = (vis[gm] // 2 + np.array([127, 0, 127], np.uint8))
