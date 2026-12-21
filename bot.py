@@ -676,7 +676,7 @@ def main():
         if in_battle and match is None:
             match = {"start": now, "gas_time": 0.0, "fight_time": 0.0, "stuck": 0, "retreats": 0, "hp_min": 1.0,
                      "taps0": dict(keys.taps), "mode": cfg["mode"], "max_enemies": 0}
-            log("--- матч начался ---")
+            log(f"--- матч начался --- (боец в настройках: {cfg['brawler']}; другой боец - запусти brawler.bat)")
             if cfg["debug_shots"] == "last_match":
                 clean_debug()                    # храним снимки только последнего матча
         if match is not None and not in_battle and now - battle_lost_since > 8:
