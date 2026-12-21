@@ -18,8 +18,11 @@
   "gas_radius": 0.22,
   "gas_danger": 0.11,
   "gas_target_block": 0.04,
+  "gas_self_excl": 0.06,
+  "gas_min_blob": 120,
+  "pickup_time": 2.0,
   "stuck_window": 1.0,
-  "stuck_min_move": 0.02,
+  "stuck_min_move": 0.012,
   "self_enemy_dist": 0.035,
   "preview_w": 640
 }

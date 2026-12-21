@@ -54,8 +54,11 @@ DEFAULT_CFG = {
     "gas_radius": 0.22,          # газ ближе этого - учитываем при движении
     "gas_danger": 0.11,          # газ ближе этого - бросаем всё и убегаем
     "gas_target_block": 0.04,    # цель, у которой газ ближе этого, игнорируем
+    "gas_self_excl": 0.06,       # вокруг себя газ не ищем (кольцо под бойцом зелёное)
+    "gas_min_blob": 120,         # минимальный размер облака газа (пикс. на картинке 320 px)
+    "pickup_time": 2.0,          # сколько секунд идём за кубком после сломанного ящика
     "stuck_window": 1.0,
-    "stuck_min_move": 0.02,
+    "stuck_min_move": 0.012,
     "self_enemy_dist": 0.035,
     "preview_w": 640,
 }
@@ -151,6 +154,12 @@ class Keys:
         self.set_move(set())
 
 
+def aim_at(rect, x, y):
+    """Ставим курсор на цель внутри окна BlueStacks: прицельный супер летит в сторону курсора."""
+    user32.SetCursorPos(int(rect["left"] + x), int(rect["top"] + y))
+    time.sleep(0.03)
+
+
 def pressed_once(vk, state={}):
     down = bool(user32.GetAsyncKeyState(vk) & 0x8000)
     was = state.get(vk, False)
@@ -169,8 +178,9 @@ def log(msg):
 GAS_W = 320
 
 
-def gas_points(img, hud_top):
-    """Координаты пикселей газа (в масштабе полного кадра). Газ - светло-мятные облака."""
+def gas_points(img, hud_top, me_xy=None, me_excl=0.06, min_blob=60):
+    """Координаты пикселей газа (в масштабе полного кадра). Газ - светло-мятные облака.
+    Мелкие пятна (эффекты, кольцо под бойцом) отбрасываются, круг вокруг себя - тоже."""
     h, w = img.shape[:2]
     gh = int(h * GAS_W / w)
     small = cv2.resize(img, (GAS_W, gh), interpolation=cv2.INTER_AREA)
@@ -178,6 +188,12 @@ def gas_points(img, hud_top):
     m = cv2.inRange(hsv, (45, 65, 165), (63, 145, 240))
     m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     m[: int(gh * hud_top)] = 0
+    if me_xy is not None:
+        cv2.circle(m, (int(me_xy[0] * GAS_W / w), int(me_xy[1] * GAS_W / w)), int(me_excl * GAS_W), 0, -1)
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+    keep = np.zeros(n, bool)
+    keep[1:] = stats[1:, cv2.CC_STAT_AREA] >= min_blob
+    m = np.where(keep[lab], 255, 0).astype(np.uint8)
     ys, xs = np.nonzero(m)
     k = w / GAS_W
     return xs.astype(np.float32) * k, ys.astype(np.float32) * k, m
@@ -251,6 +267,8 @@ def main():
     unstuck_until, unstuck_dir = 0, (0.0, 0.0)
     motion = []              # (t, cam_dx, cam_dy, me_x, me_y, moving)
     no_me_since = None
+    box_track = None         # [x, y, t] - последний ящик, который ломали
+    pickup = None            # [x, y, until] - туда выпал кубок силы
     match = None             # статистика текущего матча
     frames, t_fps, fps = 0, time.time(), 0.0
 
@@ -275,6 +293,7 @@ def main():
         img = np.ascontiguousarray(np.asarray(sct.grab(rect))[:, :, :3])
         h, w = img.shape[:2]
         hud = cfg["hud_top"]
+        cdx, cdy = cam.update(img, hud)          # сдвиг карты с прошлого кадра
         r = model.predict(img, imgsz=960, conf=cfg["conf"], device=0, verbose=False)[0]
 
         dets = []
@@ -306,7 +325,7 @@ def main():
         enemies = [d for d in enemies if math.hypot(center(d)[0] - mx, center(d)[1] - my) / w > cfg["self_enemy_dist"]]
 
         # --- газ ---
-        gx, gy, gmask = gas_points(img, hud)
+        gx, gy, gmask = gas_points(img, hud, (mx, my), cfg["gas_self_excl"], cfg["gas_min_blob"])
         gas_min, gas_push = 9.9, (0.0, 0.0)
         if len(gx):
             dx, dy = mx - gx, my - gy
@@ -345,6 +364,12 @@ def main():
             log(f"--- матч закончился: {res}")
             match = None
 
+        # точки на карте сдвигаются вместе с картой
+        if box_track:
+            box_track[0] += cdx; box_track[1] += cdy
+        if pickup:
+            pickup[0] += cdx; pickup[1] += cdy
+
         # --- решение ---
         R = cfg["attack_range"]
         state, target = "idle", None
@@ -377,6 +402,7 @@ def main():
                         keys.tap("space"); last["fire"] = now
                     # супер: у Эль Примо - прыжок, чтобы догнать врага; у Шелли - выстрел вблизи
                     if cfg["super_min"] <= tgt_dist <= cfg["super_max"] and now - last["super"] > cfg["super_every"]:
+                        aim_at(rect, tx, ty)
                         keys.tap("e"); last["super"] = now
                     if tgt_dist < max(R, cfg["super_max"]) and now - last["hyper"] > cfg["hyper_every"]:
                         keys.tap("q"); last["hyper"] = now
@@ -391,6 +417,7 @@ def main():
                 target = (tx, ty)
                 state = f"box d={tgt_dist:.2f}"
                 move = (dx, dy) if tgt_dist > R * 0.5 else (0.0, 0.0)
+                box_track = [tx, ty, now]
                 if active and tgt_dist < R and now - last["fire"] > cfg["fire_every"]:
                     keys.tap("space"); last["fire"] = now
             else:
@@ -399,6 +426,20 @@ def main():
                     wander_dir = (math.cos(a), math.sin(a))
                     last["wander"] = now
                 state, move = "wander", wander_dir
+
+            # --- ящик пропал рядом с нами = сломан -> идём за кубком ---
+            if box_track and not state.startswith("box") and now - box_track[2] > 0.4:
+                if now - box_track[2] < 3 and math.hypot(box_track[0] - mx, box_track[1] - my) / w < 0.2:
+                    pickup = [box_track[0], box_track[1], now + cfg["pickup_time"]]
+                box_track = None
+            if pickup:
+                pd = math.hypot(pickup[0] - mx, pickup[1] - my) / w
+                close_enemy = tgt_dist is not None and state.startswith(("fight", "chase")) and tgt_dist < R * 1.5
+                if now > pickup[2] or pd < 0.025:
+                    pickup = None
+                elif not close_enemy:
+                    state, move = f"pickup d={pd:.2f}", (pickup[0] - mx, pickup[1] - my)
+                    target = (pickup[0], pickup[1])
 
             # --- газ важнее всего ---
             if gas_min < cfg["gas_danger"]:
@@ -417,7 +458,6 @@ def main():
                     wander_dir = norm(move)
 
             # --- застревание: по сдвигу карты, а не по позиции на экране ---
-            cdx, cdy = cam.update(img, hud)
             moving = bool(move_keys(*move)) and active
             motion.append((now, cdx, cdy, mx, my, moving))
             motion = [p for p in motion if now - p[0] < cfg["stuck_window"]]
@@ -434,8 +474,6 @@ def main():
                         match["stuck"] += 1
             if now < unstuck_until and not state.startswith("ESCAPE"):
                 move, state = unstuck_dir, state + " unstuck"
-        else:
-            cam.update(img, hud)
 
         keys.set_move(move_keys(*move) if active else set())
 
@@ -458,25 +496,31 @@ def main():
             log(f"{'АКТИВЕН' if active else 'ждёт  '} {state:30s} враги={len(enemies)} ящики={len(boxes)} "
                 f"газ={gas_txt} keys={''.join(sorted(keys.held)) or '-'} fps={fps:.0f}")
 
-        # --- картинка ---
-        vis = img.copy()
+        # --- картинка (рисуем на уменьшенной копии - так быстрее) ---
+        pw = cfg["preview_w"]
+        k = pw / w
+        vis = cv2.resize(img, (pw, int(h * k)), interpolation=cv2.INTER_AREA)
         if len(gx):
-            gm = cv2.resize(gmask, (w, h), interpolation=cv2.INTER_NEAREST)
-            vis[gm > 0] = (vis[gm > 0] * 0.4 + np.array([255, 0, 255]) * 0.6).astype(np.uint8)
-        for cls, s, x1, y1, x2, y2 in dets:
+            gm = cv2.resize(gmask, (vis.shape[1], vis.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
+            vis[gm] = (vis[gm] // 2 + np.array([127, 0, 127], np.uint8))
+        P = lambda x, y: (int(x * k), int(y * k))
+        for cls, s_, x1, y1, x2, y2 in dets:
             col = {"me": (80, 220, 80), "ally": (255, 200, 60), "enemy": (60, 60, 255), "box": (0, 200, 255)}[cls]
-            cv2.rectangle(vis, (int(x1), int(y1)), (int(x2), int(y2)), col, 3)
-        cv2.circle(vis, (int(mx), int(my)), int(R * w), (200, 200, 200), 2)
+            cv2.rectangle(vis, P(x1, y1), P(x2, y2), col, 2)
+        cv2.circle(vis, P(mx, my), int(R * w * k), (200, 200, 200), 1)
         if target:
-            cv2.line(vis, (int(mx), int(my)), (int(target[0]), int(target[1])), (0, 255, 255), 3)
+            cv2.line(vis, P(mx, my), P(*target), (0, 255, 255), 2)
         if move != (0.0, 0.0):
             mv = norm(move)
-            cv2.arrowedLine(vis, (int(mx), int(my)), (int(mx + mv[0] * 150), int(my + mv[1] * 150)), (255, 255, 0), 5)
+            cv2.arrowedLine(vis, P(mx, my), P(mx + mv[0] * 150, my + mv[1] * 150), (255, 255, 0), 2)
         label = "PAUSED" if paused else ("ACTIVE" if active else "WAIT (click BlueStacks)")
-        cv2.putText(vis, f"{label} [{cfg['mode']}] {state} fps {fps:.0f}", (20, h - 30),
-                    cv2.FONT_HERSHEY_SIMPLEX, 1.1, (255, 255, 255), 3)
-        pw = cfg["preview_w"]
-        cv2.imshow("bot", cv2.resize(vis, (pw, int(h * pw / w))))
+        cv2.putText(vis, f"{label} [{cfg['mode']}] {state} fps {fps:.0f}", (8, vis.shape[0] - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
+        if state.startswith("ESCAPE") and now - last.get("gas_shot", 0) > 10:
+            last["gas_shot"] = now              # кадр для проверки: правда ли там газ
+            os.makedirs(os.path.join(ROOT, "debug"), exist_ok=True)
+            cv2.imwrite(os.path.join(ROOT, "debug", time.strftime("gas_%H%M%S.jpg")), vis)
+        cv2.imshow("bot", vis)
         cv2.waitKey(1)
 
     keys.release_all()

@@ -17,3 +17,4 @@ status.json
 matches.jsonl
 commander_log.jsonl
 config_history/
+debug/
