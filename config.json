@@ -24,5 +24,13 @@
   "stuck_window": 1.0,
   "stuck_min_move": 0.012,
   "self_enemy_dist": 0.035,
-  "preview_w": 640
+  "preview_w": 640,
+  "hp_bar_full": 0.054,
+  "hp_retreat": 0.35,
+  "hp_resume": 0.7,
+  "hp_burst_drop": 0.3,
+  "hp_burst_window": 2.0,
+  "retreat_min_time": 2.5,
+  "confirm_dist": 0.05,
+  "attack_conf": 0.45
 }

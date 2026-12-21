@@ -52,6 +52,8 @@ BOUNDS = {
     "gas_radius": (0.12, 0.40),
     "gas_danger": (0.06, 0.20),
     "wander_change": (1.0, 6.0),
+    "hp_retreat": (0.2, 0.6),
+    "hp_resume": (0.5, 0.9),
 }
 
 SYSTEM = """You are the tactical commander of a Brawl Stars bot (mode: Showdown and others).

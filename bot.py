@@ -1,4 +1,4 @@
-"""Brawl Stars bot v2.1 (Эль Примо / Шелли, правила + настройки из config.json).
+"""Brawl Stars bot v3 (Эль Примо / Шелли, правила + настройки из config.json).
 
 Видит игру через YOLO (models/bs_v1.pt) + цветовую маску ядовитого газа.
 Жмёт клавиши BlueStacks: WASD, Space - атака, E - супер, F - гаджет, Q - гиперзаряд.
@@ -9,6 +9,10 @@
   * враг, совпадающий с собой, отбрасывается;
   * все числа - в config.json, файл перечитывается на лету (его будет править LLM-тактик);
   * status.json (раз в секунду) и matches.jsonl (итог каждого матча) - данные для тактика.
+
+v3: читает свою полоску здоровья; при низком здоровье или резком уроне - не атакует
+и уходит от врагов, пока не восстановится. Атакует только подтверждённые цели
+(видны 2 кадра подряд), чтобы не бить воздух.
 
 Безопасность: клавиши жмутся только когда окно BlueStacks активно. F8 - пауза, F9 - выход.
 """
@@ -57,6 +61,14 @@ DEFAULT_CFG = {
     "gas_self_excl": 0.06,       # вокруг себя газ не ищем (кольцо под бойцом зелёное)
     "gas_min_blob": 120,         # минимальный размер облака газа (пикс. на картинке 320 px)
     "pickup_time": 2.0,          # сколько секунд идём за кубком после сломанного ящика
+    "hp_bar_full": 0.054,        # длина полной полоски здоровья (доли ширины), уточняется в матче
+    "hp_retreat": 0.35,          # здоровья меньше - отступаем и не атакуем
+    "hp_resume": 0.70,           # отступаем, пока не восстановится до этого
+    "hp_burst_drop": 0.30,       # потеряли столько за hp_burst_window секунд - тоже отступаем
+    "hp_burst_window": 2.0,
+    "retreat_min_time": 2.5,
+    "confirm_dist": 0.05,        # цель подтверждена, если и в прошлом кадре рядом была такая же
+    "attack_conf": 0.45,
     "stuck_window": 1.0,
     "stuck_min_move": 0.012,
     "self_enemy_dist": 0.035,
@@ -222,6 +234,50 @@ class CameraMotion:
         return shift
 
 
+def my_hp_bar(img, box):
+    """Зелёная полоска здоровья над своим бойцом -> (длина_пикс, (x, y)) или None.
+    Полоска: несколько строк подряд, где самый длинный зелёный отрезок начинается в одной точке
+    (левый край полоски чуть левее центра бойца) и почти одной длины. Ник так ровно не выстраивается."""
+    h, w = img.shape[:2]
+    x1, y1, x2, y2 = box
+    cx, bh = (x1 + x2) / 2, y2 - y1
+    rx1, rx2 = int(max(0, cx - 0.07 * w)), int(min(w, cx + 0.07 * w))
+    ry1, ry2 = int(max(0, y1 - 0.05 * h)), int(min(h, y1 + 0.6 * bh))
+    roi = img[ry1:ry2, rx1:rx2]
+    if roi.size == 0:
+        return None
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    g = (cv2.inRange(hsv, (24, 110, 130), (80, 255, 255)) > 0).astype(np.int8)
+    d = np.diff(np.pad(g, ((0, 0), (1, 1))), axis=1)
+    runs = []
+    for r in range(g.shape[0]):
+        st, en = np.nonzero(d[r] == 1)[0], np.nonzero(d[r] == -1)[0]
+        if len(st):
+            L = en - st
+            i = int(L.argmax())
+            runs.append((int(st[i]) + rx1, int(L[i])))
+        else:
+            runs.append((0, 0))
+    min_rows = max(3, int(0.005 * h))
+    left_lo, left_hi = cx - 0.05 * w, cx - 0.005 * w
+    groups, cur = [], []
+    for r, (s, L) in enumerate(runs):
+        ok = 0.004 * w <= L <= 0.07 * w and left_lo <= s <= left_hi
+        if ok and cur and abs(s - cur[-1][1]) <= 3 and abs(L - cur[-1][2]) <= max(3, 0.15 * L):
+            cur.append((r, s, L))
+        else:
+            if len(cur) >= min_rows:
+                groups.append(cur)
+            cur = [(r, s, L)] if ok else []
+    if len(cur) >= min_rows:
+        groups.append(cur)
+    if not groups:
+        return None
+    gb = max(groups, key=lambda g: len(g) * np.median([x[2] for x in g]))
+    L = int(np.median([x[2] for x in gb]))
+    return L, (gb[0][1], ry1 + gb[len(gb) // 2][0])
+
+
 def move_keys(dx, dy):
     n = math.hypot(dx, dy)
     if n < 1e-6:
@@ -269,6 +325,10 @@ def main():
     no_me_since = None
     box_track = None         # [x, y, t] - последний ящик, который ломали
     pickup = None            # [x, y, until] - туда выпал кубок силы
+    hp_hist = []             # (t, доля здоровья)
+    hp_full = None
+    retreat_until = 0
+    prev_enemies, prev_boxes = [], []
     match = None             # статистика текущего матча
     frames, t_fps, fps = 0, time.time(), 0.0
 
@@ -324,6 +384,38 @@ def main():
                 no_me_since = no_me_since or now
         enemies = [d for d in enemies if math.hypot(center(d)[0] - mx, center(d)[1] - my) / w > cfg["self_enemy_dist"]]
 
+        # --- подтверждение целей: была рядом в прошлом кадре (с учётом сдвига карты) ---
+        def confirmed(d, prev):
+            x, y = center(d)
+            return d[1] >= cfg["attack_conf"] and any(
+                math.hypot(x - (px + cdx), y - (py + cdy)) / w < cfg["confirm_dist"] for px, py in prev)
+        enemies_conf = [d for d in enemies if confirmed(d, prev_enemies)]
+        boxes_conf = [d for d in boxes if confirmed(d, prev_boxes)]
+        prev_enemies = [center(d) for d in enemies]
+        prev_boxes = [center(d) for d in boxes]
+
+        # --- своё здоровье по полоске (медиана за 0.6 с - вспышки и эффекты не мешают) ---
+        hp = None
+        if mes:
+            bar = my_hp_bar(img, mes[0][2:6])
+            if bar and bar[0] / w <= 0.07:
+                L = bar[0] / w
+                hp_full = max(hp_full or cfg["hp_bar_full"], min(L, 0.065)) if L > 0.045 else (hp_full or cfg["hp_bar_full"])
+                hp_hist.append((now, min(1.0, L / hp_full)))
+        hp_hist = [p_ for p_ in hp_hist if now - p_[0] < max(cfg["hp_burst_window"], 0.6) + 0.5]
+        recent = [v for t_, v in hp_hist if now - t_ < 0.6]
+        if len(recent) >= 2:
+            hp = float(np.median(recent))
+            old = [v for t_, v in hp_hist if now - t_ > cfg["hp_burst_window"] - 0.3]
+            burst = bool(old) and max(old) - hp >= cfg["hp_burst_drop"]
+            if hp < cfg["hp_retreat"] or burst:
+                if now > retreat_until and match:
+                    match["retreats"] += 1
+                retreat_until = max(retreat_until, now + cfg["retreat_min_time"])
+            elif now < retreat_until and hp < cfg["hp_resume"]:
+                retreat_until = max(retreat_until, now + 0.5)   # продлеваем, пока не восстановимся
+        retreating = now < retreat_until
+
         # --- газ ---
         gx, gy, gmask = gas_points(img, hud, (mx, my), cfg["gas_self_excl"], cfg["gas_min_blob"])
         gas_min, gas_push = 9.9, (0.0, 0.0)
@@ -350,7 +442,7 @@ def main():
 
         # --- учёт матча ---
         if in_battle and match is None:
-            match = {"start": now, "gas_time": 0.0, "fight_time": 0.0, "stuck": 0,
+            match = {"start": now, "gas_time": 0.0, "fight_time": 0.0, "stuck": 0, "retreats": 0, "hp_min": 1.0,
                      "taps0": dict(keys.taps), "mode": cfg["mode"], "max_enemies": 0}
             log("--- матч начался ---")
         if match is not None and not in_battle and no_me_since and now - no_me_since > 8:
@@ -358,7 +450,8 @@ def main():
                    "time_in_gas_danger": round(match["gas_time"], 1), "fight_time": round(match["fight_time"], 1),
                    "stuck_events": match["stuck"], "max_enemies_seen": match["max_enemies"], "mode": match["mode"],
                    "shots": keys.taps["space"] - match["taps0"]["space"],
-                   "supers": keys.taps["e"] - match["taps0"]["e"]}
+                   "supers": keys.taps["e"] - match["taps0"]["e"],
+                   "retreats": match["retreats"], "hp_min": round(match["hp_min"], 2)}
             with open(MATCHES_PATH, "a", encoding="utf-8") as f:
                 f.write(json.dumps(res, ensure_ascii=False) + "\n")
             log(f"--- матч закончился: {res}")
@@ -397,7 +490,8 @@ def main():
                         move = (-dx + move[0] * 0.5, -dy + move[1] * 0.5)
                     if match:
                         match["fight_time"] += dt
-                if active:
+                tgt_ok = tgt in enemies_conf
+                if active and tgt_ok and not retreating:
                     if tgt_dist < R and now - last["fire"] > cfg["fire_every"]:
                         keys.tap("space"); last["fire"] = now
                     # супер: у Эль Примо - прыжок, чтобы догнать врага; у Шелли - выстрел вблизи
@@ -418,7 +512,7 @@ def main():
                 state = f"box d={tgt_dist:.2f}"
                 move = (dx, dy) if tgt_dist > R * 0.5 else (0.0, 0.0)
                 box_track = [tx, ty, now]
-                if active and tgt_dist < R and now - last["fire"] > cfg["fire_every"]:
+                if active and tgt in boxes_conf and not retreating and tgt_dist < R and now - last["fire"] > cfg["fire_every"]:
                     keys.tap("space"); last["fire"] = now
             else:
                 if now - last["wander"] > cfg["wander_change"]:
@@ -440,6 +534,24 @@ def main():
                 elif not close_enemy:
                     state, move = f"pickup d={pd:.2f}", (pickup[0] - mx, pickup[1] - my)
                     target = (pickup[0], pickup[1])
+
+            # --- мало здоровья / резкий урон: не атакуем, уходим от врагов ---
+            if retreating:
+                if match and hp is not None:
+                    match["hp_min"] = min(match["hp_min"], hp)
+                if enemies:
+                    ax = sum((mx - center(d)[0]) / max(math.hypot(mx - center(d)[0], my - center(d)[1]), 1) ** 2 for d in enemies)
+                    ay = sum((my - center(d)[1]) / max(math.hypot(mx - center(d)[0], my - center(d)[1]), 1) ** 2 for d in enemies)
+                    move = norm((ax, ay))
+                    # уходя, слегка петляем, чтобы в спину попадали реже
+                    side = 1 if int(now * 2) % 2 == 0 else -1
+                    move = (move[0] - move[1] * 0.35 * side, move[1] + move[0] * 0.35 * side)
+                elif not state.startswith("pickup"):
+                    move = (0.0, 0.0)               # врагов не видно - стоим и восстанавливаемся
+                state = f"RETREAT hp={hp:.2f}" if hp is not None else "RETREAT"
+                target = None
+            elif match and hp is not None:
+                match["hp_min"] = min(match["hp_min"], hp)
 
             # --- газ важнее всего ---
             if gas_min < cfg["gas_danger"]:
@@ -485,7 +597,8 @@ def main():
             last["status"] = now
             st = {"t": time.strftime("%H:%M:%S"), "active": active, "in_battle": in_battle, "mode": cfg["mode"],
                   "state": state, "me_visible": bool(mes), "enemies": len(enemies), "enemies_reachable": len(enemies_ok),
-                  "boxes": len(boxes), "gas_nearest": round(gas_min, 3) if gas_min < 9 else None, "fps": round(fps, 1)}
+                  "boxes": len(boxes), "hp": round(hp, 2) if hp is not None else None,
+                  "retreating": retreating, "gas_nearest": round(gas_min, 3) if gas_min < 9 else None, "fps": round(fps, 1)}
             try:
                 with open(STATUS_PATH + ".tmp", "w", encoding="utf-8") as f:
                     json.dump(st, f, ensure_ascii=False)
@@ -493,7 +606,8 @@ def main():
             except OSError:
                 pass
             gas_txt = f"{gas_min:.2f}" if gas_min < 9 else "-"
-            log(f"{'АКТИВЕН' if active else 'ждёт  '} {state:30s} враги={len(enemies)} ящики={len(boxes)} "
+            hp_txt = f"{hp:.2f}" if hp is not None else "-"
+            log(f"{'АКТИВЕН' if active else 'ждёт  '} {state:30s} hp={hp_txt} враги={len(enemies)} ящики={len(boxes)} "
                 f"газ={gas_txt} keys={''.join(sorted(keys.held)) or '-'} fps={fps:.0f}")
 
         # --- картинка (рисуем на уменьшенной копии - так быстрее) ---
