@@ -45,9 +45,8 @@ DEFAULT_CMD = {
 MODES = ["auto", "aggressive", "defensive", "farm"]
 # что тактику разрешено менять, и в каких пределах
 BOUNDS = {
-    "attack_range": (0.18, 0.26),      # дальность Шелли почти постоянна - только калибровка
     "chase_factor": (0.4, 1.2),
-    "retreat_factor": (0.1, 0.8),
+    "retreat_factor": (0.0, 0.8),
     "fire_every": (0.2, 1.0),
     "super_range_factor": (0.3, 1.0),
     "gas_radius": (0.12, 0.40),
@@ -55,8 +54,8 @@ BOUNDS = {
     "wander_change": (1.0, 6.0),
 }
 
-SYSTEM = """You are the tactical commander of a Brawl Stars bot (mode: Showdown and others, brawler: Shelly,
-a short-range shotgun brawler that is strong up close and weak at long range).
+SYSTEM = """You are the tactical commander of a Brawl Stars bot (mode: Showdown and others).
+The brawler is named in the status (El Primo = melee tank with a jump super; Shelly = short-range shotgun).
 A fast rule-based controller plays in real time; you only choose its high-level behaviour.
 
 Modes:
@@ -177,7 +176,7 @@ def main():
                     img = np.ascontiguousarray(np.asarray(sct.grab(client_rect(hwnd)))[:, :, :3])
                 except Exception:
                     img = None
-            q = ("Live status from the vision system:\n" + json.dumps(status) +
+            q = (f"Brawler: {cfg.get('brawler')}. Live status from the vision system:\n" + json.dumps(status) +
                  f"\nCurrent mode: {cfg.get('mode')}. Choose the mode for the next few seconds.\n"
                  'Reply: {"mode": "auto|aggressive|defensive|farm", "reason": "<short>"}')
             try:

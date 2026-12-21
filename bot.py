@@ -1,4 +1,4 @@
-"""Brawl Stars bot v2 (Шелли, правила + настройки из config.json).
+"""Brawl Stars bot v2.1 (Эль Примо / Шелли, правила + настройки из config.json).
 
 Видит игру через YOLO (models/bs_v1.pt) + цветовую маску ядовитого газа.
 Жмёт клавиши BlueStacks: WASD, Space - атака, E - супер, F - гаджет, Q - гиперзаряд.
@@ -35,16 +35,20 @@ STATUS_PATH = os.path.join(ROOT, "status.json")
 MATCHES_PATH = os.path.join(ROOT, "matches.jsonl")
 
 DEFAULT_CFG = {
+    "brawler": "el_primo",       # для справки; числа ниже - уже под этого бойца
     "mode": "auto",              # auto | aggressive | defensive | farm  (выбирает тактик)
+    "fight_style": "stick",      # stick - держаться вплотную (танк), strafe - кружить на дистанции (Шелли)
     "conf": 0.40,
     "hud_top": 0.13,
-    "attack_range": 0.22,        # доли ширины окна
-    "chase_factor": 0.85,        # бежим к врагу, пока дальше attack_range*chase_factor
-    "retreat_factor": 0.35,      # отступаем, если ближе attack_range*retreat_factor
-    "fire_every": 0.30,
+    "attack_range": 0.13,        # доли ширины окна
+    "chase_factor": 0.6,        # бежим к врагу, пока дальше attack_range*chase_factor
+    "retreat_factor": 0.0,      # отступаем, если ближе attack_range*retreat_factor
+    "fire_every": 0.25,
     "super_every": 1.0,
-    "super_range_factor": 0.75,
-    "gadget_every": 6.0,
+    "super_min": 0.13,            # супер жмём, когда враг дальше super_min и ближе super_max (доли ширины)
+    "super_max": 0.30,
+    "gadget_range": 0.10,
+    "gadget_every": 3.0,
     "hyper_every": 3.0,
     "wander_change": 2.5,
     "gas_radius": 0.22,          # газ ближе этого - учитываем при движении
@@ -55,9 +59,10 @@ DEFAULT_CFG = {
     "self_enemy_dist": 0.035,
     "preview_w": 640,
 }
-MODE_PRESETS = {
-    "aggressive": {"chase_factor": 0.6, "retreat_factor": 0.2},
-    "defensive": {"chase_factor": 1.0, "retreat_factor": 0.6},
+# режим тактика = множители к базовым числам бойца
+MODE_MULT = {
+    "aggressive": {"chase_factor": 0.8, "retreat_factor": 0.5},
+    "defensive": {"chase_factor": 1.2, "retreat_factor": 1.6},
     "farm": {},
     "auto": {},
 }
@@ -81,7 +86,8 @@ class Config:
                 new = json.load(f)
             d = dict(DEFAULT_CFG)
             d.update({k: v for k, v in new.items() if k in DEFAULT_CFG})
-            d.update(MODE_PRESETS.get(d["mode"], {}))
+            for k, mul in MODE_MULT.get(d["mode"], {}).items():
+                d[k] = d[k] * mul
             self.data, self.mtime = d, m
             return True
         except Exception as e:       # битый JSON от тактика не должен ронять бота
@@ -358,19 +364,23 @@ def main():
                     state, move = "chase", (dx, dy)
                 else:
                     side = 1 if int(now) % 2 == 0 else -1
-                    state, move = "fight", (-dy * side, dx * side)
+                    if cfg["fight_style"] == "stick":      # танк: давим вплотную, чуть смещаясь
+                        state, move = "fight", (dx - dy * side * 0.3, dy + dx * side * 0.3)
+                    else:                                  # стрелок: кружим на дистанции
+                        state, move = "fight", (-dy * side, dx * side)
                     if tgt_dist < R * cfg["retreat_factor"]:
                         move = (-dx + move[0] * 0.5, -dy + move[1] * 0.5)
                     if match:
                         match["fight_time"] += dt
-                if active and tgt_dist < R:
-                    if now - last["fire"] > cfg["fire_every"]:
+                if active:
+                    if tgt_dist < R and now - last["fire"] > cfg["fire_every"]:
                         keys.tap("space"); last["fire"] = now
-                    if tgt_dist < R * cfg["super_range_factor"] and now - last["super"] > cfg["super_every"]:
+                    # супер: у Эль Примо - прыжок, чтобы догнать врага; у Шелли - выстрел вблизи
+                    if cfg["super_min"] <= tgt_dist <= cfg["super_max"] and now - last["super"] > cfg["super_every"]:
                         keys.tap("e"); last["super"] = now
-                    if now - last["hyper"] > cfg["hyper_every"]:
+                    if tgt_dist < max(R, cfg["super_max"]) and now - last["hyper"] > cfg["hyper_every"]:
                         keys.tap("q"); last["hyper"] = now
-                    if tgt_dist < R * 0.5 and now - last["gadget"] > cfg["gadget_every"]:
+                    if tgt_dist < cfg["gadget_range"] and now - last["gadget"] > cfg["gadget_every"]:
                         keys.tap("f"); last["gadget"] = now
                 state += f" d={tgt_dist:.2f}"
             elif boxes_ok:
