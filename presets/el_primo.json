@@ -40,5 +40,6 @@
   "blast_min_hp": 0.3,
   "enemy_bar_full": 0.042,
   "low_hp_weight": 0.8,
-  "super_type": "jump"
+  "super_type": "jump",
+  "debug_shots": "last_match"
 }

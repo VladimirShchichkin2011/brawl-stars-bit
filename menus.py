@@ -24,9 +24,12 @@ SCREENS = {
     "play_again": ("play_again.png", (1000, 880, 1560, 1080), (1290, 990)),
     "lobby": ("lobby_play.png", (1300, 840, 1920, 1080), (1654, 970)),
     "matchmaking": ("matchmaking_exit.png", (0, 880, 420, 1080), None),
-    "result_exit": ("result_exit.png", (1400, 880, 1920, 1080), None),   # итоги, где «ИГРАТЬ СНОВА» не нашлась
+    "result_exit": ("result_exit.png", (1400, 880, 1920, 1080), (1693, 995)),  # итоги без «ИГРАТЬ СНОВА»: «ВЫЙТИ» в лобби
+    "spectator_exit": ("spectator_exit.png", (820, 920, 1100, 1060), (957, 995)),  # погиб, смотрим чужой бой: «Выйти»
 }
-MENU_SCREENS = set(SCREENS)          # на любом из них клавиатуру трогать НЕЛЬЗЯ
+MENU_SCREENS = set(SCREENS)
+# если на экране видно несколько кнопок - какую считать главной
+PRIORITY = ["play_again", "lobby", "spectator_exit", "matchmaking", "result_exit"]          # на любом из них клавиатуру трогать НЕЛЬЗЯ
 THRESH = 0.72
 
 
@@ -47,6 +50,7 @@ class MenuNavigator:
         self.battle_fn = lambda: False
         self.last_unknown_save = 0
         self.stop = False
+        self.save_shots = True       # False - вообще не сохранять снимки на диск
         self.same = 0
         self.prev_tapped = None
         os.makedirs(DBG_DIR, exist_ok=True)
@@ -91,20 +95,27 @@ class MenuNavigator:
         self.taps += 1
         self.last_tap = time.time()
         self.log(f"МЕНЮ: нажал «{why}» ({x}, {y})")
+        self.save(img, why)
+
+    def save(self, img, why):
+        if not self.save_shots:
+            return
+        os.makedirs(DBG_DIR, exist_ok=True)
         cv2.imwrite(os.path.join(DBG_DIR, time.strftime(f"%H%M%S_{why}.jpg")), cv2.resize(img, (960, 540)))
 
     # ---------- распознавание ----------
     def classify(self, img):
-        best, best_s = None, 0.0
+        scores = {}
         for name, (_, (x1, y1, x2, y2), _) in SCREENS.items():
             roi = img[y1:min(y2, img.shape[0]), x1:x2]
             t = self.tpl[name]
             if roi.shape[0] < t.shape[0] or roi.shape[1] < t.shape[1]:
                 continue
-            s = float(cv2.matchTemplate(roi, t, cv2.TM_CCOEFF_NORMED).max())
-            if s > best_s:
-                best, best_s = name, s
-        return (best, best_s) if best_s >= THRESH else (None, best_s)
+            scores[name] = float(cv2.matchTemplate(roi, t, cv2.TM_CCOEFF_NORMED).max())
+        for name in PRIORITY:
+            if scores.get(name, 0) >= THRESH:
+                return name, scores[name]
+        return None, max(scores.values(), default=0.0)
 
     # ---------- один шаг (вызывать раз в 1-2 с, когда боя нет) ----------
     def step(self):
@@ -117,14 +128,14 @@ class MenuNavigator:
         if screen is None and not self.battle_fn() and now - self.last_unknown_save > 15:
             self.last_unknown_save = now          # незнакомые экраны вне боя - на проверку
             if len(os.listdir(DBG_DIR)) < 200:
-                cv2.imwrite(os.path.join(DBG_DIR, time.strftime("%H%M%S_unknown.jpg")), cv2.resize(img, (960, 540)))
+                self.save(img, "unknown")
         if screen != self.last_screen:
             self.log(f"МЕНЮ: экран {screen or 'незнакомый'} (совпадение {score:.2f})")
             self.last_screen = screen
         if screen is None:
             self.unknown_since = self.unknown_since or now
             if self.allow_back and not self.battle_fn() and now - self.unknown_since > 12 and self.backs < 3 and now - self.last_tap > 4:
-                cv2.imwrite(os.path.join(DBG_DIR, time.strftime("%H%M%S_unknown.jpg")), cv2.resize(img, (960, 540)))
+                self.save(img, "unknown")
                 self.dev.keyevent(4)            # «Назад»
                 self.backs += 1
                 self.last_tap = now

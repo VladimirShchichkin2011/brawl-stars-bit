@@ -1,4 +1,4 @@
-"""Brawl Stars bot v4.2 (Эль Примо / Шелли, правила + настройки из config.json).
+"""Brawl Stars bot v4.3 (Эль Примо / Шелли, правила + настройки из config.json).
 
 Видит игру через YOLO (models/bs_v1.pt) + цветовую маску ядовитого газа.
 Жмёт клавиши BlueStacks: WASD, Space - атака, E - супер, F - гаджет, Q - гиперзаряд.
@@ -10,6 +10,8 @@
   * все числа - в config.json, файл перечитывается на лету (его будет править LLM-тактик);
   * status.json (раз в секунду) и matches.jsonl (итог каждого матча) - данные для тактика.
 
+v4.3: после гибели сам жмёт «Выйти»; снимки для отладки хранятся только за последний матч
+(config "debug_shots": "last_match" | "off" | "keep"), старые удаляются автоматически.
 v4.2: (1) обход препятствий «вдоль стены» с памятью тупиков вместо случайных рывков;
 (2) видит здоровье врагов: добивает раненых, супер - по здоровью цели (добить / не тратить зря).
 v4.1: клавиши жмутся ТОЛЬКО в подтверждённом бою (свой боец виден >=60% кадров за 1.5 с
@@ -84,6 +86,7 @@ DEFAULT_CFG = {
     "blast_min_hp": 0.30,        # мощный супер не тратим на почти мёртвого - добьём обычной атакой
     "enemy_bar_full": 0.042,     # длина полной полоски врага (доли ширины)
     "low_hp_weight": 0.8,        # насколько охотнее выбираем раненого врага, а не ближайшего
+    "debug_shots": "last_match",  # снимки в debug/: last_match - только за последний матч, off - не сохранять, keep - копить
     "auto_menus": True,          # сам жмёт ИГРАТЬ / ИГРАТЬ СНОВА между матчами
     "max_matches": 0,            # остановиться после стольких матчей (0 - без ограничения)
     "stuck_window": 1.0,
@@ -181,6 +184,23 @@ class Keys:
 
     def release_all(self):
         self.set_move(set())
+
+
+def clean_debug():
+    """Удаляем снимки из debug/ (и debug/menus/) - вызывается при старте и в начале каждого матча."""
+    removed = 0
+    for sub in ("", "menus"):
+        d = os.path.join(ROOT, "debug", sub)
+        if not os.path.isdir(d):
+            continue
+        for f in os.listdir(d):
+            if f.lower().endswith(".jpg"):
+                try:
+                    os.remove(os.path.join(d, f))
+                    removed += 1
+                except OSError:
+                    pass
+    return removed
 
 
 def focus_window(hwnd, rect=None):
@@ -430,7 +450,13 @@ def main():
     log("BlueStacks на переднем плане" if focus_window(hwnd, client_rect(hwnd)) else
         "Не удалось вывести BlueStacks вперёд - кликни по нему один раз")
     focus_tries = 0
+    if cfg["debug_shots"] != "keep":
+        n = clean_debug()
+        if n:
+            log(f"Удалил старые снимки отладки: {n} шт.")
     nav = MenuNavigator(log) if cfg["auto_menus"] else None
+    if nav:
+        nav.save_shots = cfg["debug_shots"] != "off"
     last_any_det = time.time()
     matches_done = 0
     me_seen = []             # (t, виден ли свой боец)
@@ -651,6 +677,8 @@ def main():
             match = {"start": now, "gas_time": 0.0, "fight_time": 0.0, "stuck": 0, "retreats": 0, "hp_min": 1.0,
                      "taps0": dict(keys.taps), "mode": cfg["mode"], "max_enemies": 0}
             log("--- матч начался ---")
+            if cfg["debug_shots"] == "last_match":
+                clean_debug()                    # храним снимки только последнего матча
         if match is not None and not in_battle and now - battle_lost_since > 8:
             res = {"end": time.strftime("%Y-%m-%d %H:%M:%S"), "duration": round(now - match["start"], 1),
                    "time_in_gas_danger": round(match["gas_time"], 1), "fight_time": round(match["fight_time"], 1),
@@ -858,7 +886,7 @@ def main():
         label = "PAUSED" if paused else ("ACTIVE" if active else "WAIT (click BlueStacks)")
         cv2.putText(vis, f"{label} [{cfg['mode']}] {state} fps {fps:.0f}", (8, vis.shape[0] - 10),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
-        if state.startswith("ESCAPE") and now - last.get("gas_shot", 0) > 10:
+        if state.startswith("ESCAPE") and now - last.get("gas_shot", 0) > 10 and cfg["debug_shots"] != "off":
             last["gas_shot"] = now              # кадр для проверки: правда ли там газ
             os.makedirs(os.path.join(ROOT, "debug"), exist_ok=True)
             cv2.imwrite(os.path.join(ROOT, "debug", time.strftime("gas_%H%M%S.jpg")), vis)
