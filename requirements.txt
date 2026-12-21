@@ -1,0 +1,7 @@
+# torch/torchvision with CUDA: pip install torch torchvision --index-url https://download.pytorch.org/whl/cu129
+ultralytics
+adbutils
+pillow
+mss
+opencv-python
+pyyaml

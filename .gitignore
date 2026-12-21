@@ -1,0 +1,13 @@
+yolo-env/
+frames/
+to_label/
+roboflow_upload/
+dataset/
+runs/
+preview/
+pred_check/
+_old/
+*.zip
+*_log.txt
+__pycache__/
+yolo11n.pt
