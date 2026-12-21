@@ -922,8 +922,6 @@ def main():
         label = "PAUSED" if paused else ("ACTIVE" if active else "WAIT (click BlueStacks)")
         cv2.putText(vis, f"{label} [{cfg['mode']}] {state} fps {fps:.0f}", (8, vis.shape[0] - 10),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
-        cv2.putText(vis, f"BRAWLER: {cfg['brawler'].upper()}", (8, 22),        # чтобы сразу видеть, за кого он играет
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
         if state.startswith("ESCAPE") and now - last.get("gas_shot", 0) > 10 and cfg["debug_shots"] != "off":
             last["gas_shot"] = now              # кадр для проверки: правда ли там газ
             os.makedirs(os.path.join(ROOT, "debug"), exist_ok=True)
