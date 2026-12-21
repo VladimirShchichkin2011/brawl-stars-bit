@@ -1,4 +1,4 @@
-"""Brawl Stars bot v4 (Эль Примо / Шелли, правила + настройки из config.json).
+"""Brawl Stars bot v4.1 (Эль Примо / Шелли, правила + настройки из config.json).
 
 Видит игру через YOLO (models/bs_v1.pt) + цветовую маску ядовитого газа.
 Жмёт клавиши BlueStacks: WASD, Space - атака, E - супер, F - гаджет, Q - гиперзаряд.
@@ -10,6 +10,9 @@
   * все числа - в config.json, файл перечитывается на лету (его будет править LLM-тактик);
   * status.json (раз в секунду) и matches.jsonl (итог каждого матча) - данные для тактика.
 
+v4.1: клавиши жмутся ТОЛЬКО в подтверждённом бою (свой боец виден >=60% кадров за 1.5 с
+и ADB не видит лобби/итоги/подбор) - раньше WASD на экранах меню нажимали кнопки
+раскладки BlueStacks и уводили в Brawl Pass. Меню обрабатываются в фоновом потоке.
 v4: играет по кругу сам - в лобби жмёт ИГРАТЬ, после матча ИГРАТЬ СНОВА (menus.py, через ADB).
 v3.3: стартует сам (окно BlueStacks выводится на передний план автоматически);
 упреждение убрано; отступление только при здоровье <= 40%; к газу можно подходить ближе.
@@ -359,6 +362,9 @@ def main():
     nav = MenuNavigator(log) if cfg["auto_menus"] else None
     last_any_det = time.time()
     matches_done = 0
+    me_seen = []             # (t, виден ли свой боец)
+    battle_ok = False
+    battle_lost_since = time.time()
 
     paused = False
     last = {"fire": 0, "super": 0, "gadget": 0, "hyper": 0, "status": 0, "wander": 0, "cfg": 0}
@@ -374,6 +380,11 @@ def main():
     prev_enemies, prev_boxes = [], []
     match = None             # статистика текущего матча
     frames, t_fps, fps = 0, time.time(), 0.0
+
+    if nav:
+        nav.battle_fn = lambda: battle_ok
+        nav.run_forever(lambda: (not paused and not battle_ok and time.time() - battle_lost_since > 2.5
+                                 and not (cfg["max_matches"] and matches_done >= cfg["max_matches"])))
 
     while True:
         if pressed_once(VK_F9):
@@ -496,33 +507,43 @@ def main():
 
         if dets:
             last_any_det = now
-        in_battle = not (no_me_since and now - no_me_since > 3 and not enemies)
-
-        # --- меню: вне боя раз в 1.5 с смотрим экран через ADB и жмём ИГРАТЬ / ИГРАТЬ СНОВА ---
-        if (nav and cfg["auto_menus"] and not in_battle and not paused and no_me_since
-                and now - no_me_since > 4 and now - last.get("menu", 0) > 1.5):
-            last["menu"] = now
-            if cfg["max_matches"] and matches_done >= cfg["max_matches"]:
-                if not last.get("limit_logged"):
-                    log(f"Сыграно {matches_done} матчей - лимит max_matches, в новые не захожу")
-                    last["limit_logged"] = 1
-            else:
-                # «Назад» на незнакомом экране разрешаем, только если 12 с вообще ничего не видели
-                nav.allow_back = now - last_any_det > 12
-                scr = nav.step()
-                # бой вот-вот начнётся - клавиатуре нужен фокус на BlueStacks
-                if (scr in ("matchmaking", "lobby", "play_again") and user32.GetForegroundWindow() != hwnd
-                        and now - last.get("focus", 0) > 5):
-                    last["focus"] = now
-                    focus_window(hwnd, rect)
-        active = user32.GetForegroundWindow() == hwnd and not paused and in_battle
+        # --- строгая проверка «мы в бою»: свой боец виден стабильно и это точно не меню ---
+        me_seen.append((now, bool(mes)))
+        me_seen = [p_ for p_ in me_seen if now - p_[0] < 1.5]
+        menu_now = bool(nav) and nav.menu_now()
+        seen_frac = sum(v for _, v in me_seen) / len(me_seen)
+        if menu_now:
+            battle_ok = False
+        elif not battle_ok and len(me_seen) >= 4 and seen_frac >= 0.6:
+            battle_ok = True
+        elif battle_ok and len(me_seen) >= 4 and seen_frac < 0.2:
+            battle_ok = False
+        if battle_ok:
+            battle_lost_since = now
+        in_battle = battle_ok
+        nav_allow = now - last_any_det > 12
+        if nav:
+            nav.allow_back = nav_allow
+            if cfg["max_matches"] and matches_done >= cfg["max_matches"] and not last.get("limit_logged"):
+                log(f"Сыграно {matches_done} матчей - лимит max_matches, в новые не захожу")
+                last["limit_logged"] = 1
+            # бой вот-вот начнётся - клавиатуре нужен фокус на BlueStacks
+            if (nav.screen == "matchmaking" and user32.GetForegroundWindow() != hwnd
+                    and now - last.get("focus", 0) > 5):
+                last["focus"] = now
+                focus_window(hwnd, rect)
+        if mes:
+            last["me_t"] = now
+        # своего бойца нет в кадре дольше 0.3 с - клавиши не жмём вообще (это может быть уже экран итогов)
+        active = (user32.GetForegroundWindow() == hwnd and not paused and in_battle
+                  and now - last.get("me_t", 0) < 0.3)
 
         # --- учёт матча ---
         if in_battle and match is None:
             match = {"start": now, "gas_time": 0.0, "fight_time": 0.0, "stuck": 0, "retreats": 0, "hp_min": 1.0,
                      "taps0": dict(keys.taps), "mode": cfg["mode"], "max_enemies": 0}
             log("--- матч начался ---")
-        if match is not None and not in_battle and no_me_since and now - no_me_since > 8:
+        if match is not None and not in_battle and now - battle_lost_since > 8:
             res = {"end": time.strftime("%Y-%m-%d %H:%M:%S"), "duration": round(now - match["start"], 1),
                    "time_in_gas_danger": round(match["gas_time"], 1), "fight_time": round(match["fight_time"], 1),
                    "stuck_events": match["stuck"], "max_enemies_seen": match["max_enemies"], "mode": match["mode"],

@@ -9,6 +9,7 @@
 Каждое нажатие и каждый незнакомый экран сохраняются в debug/menus/ для проверки.
 """
 import os
+import threading
 import time
 
 import cv2
@@ -23,7 +24,9 @@ SCREENS = {
     "play_again": ("play_again.png", (1000, 880, 1560, 1080), (1290, 990)),
     "lobby": ("lobby_play.png", (1300, 840, 1920, 1080), (1654, 970)),
     "matchmaking": ("matchmaking_exit.png", (0, 880, 420, 1080), None),
+    "result_exit": ("result_exit.png", (1400, 880, 1920, 1080), None),   # итоги, где «ИГРАТЬ СНОВА» не нашлась
 }
+MENU_SCREENS = set(SCREENS)          # на любом из них клавиатуру трогать НЕЛЬЗЯ
 THRESH = 0.72
 
 
@@ -39,6 +42,11 @@ class MenuNavigator:
         self.last_screen = None
         self.taps = 0
         self.allow_back = True
+        self.screen = None           # последний распознанный экран (None - незнакомый/бой)
+        self.screen_t = 0.0
+        self.battle_fn = lambda: False
+        self.last_unknown_save = 0
+        self.stop = False
         self.same = 0
         self.prev_tapped = None
         os.makedirs(DBG_DIR, exist_ok=True)
@@ -105,12 +113,17 @@ class MenuNavigator:
             return "no_adb"
         screen, score = self.classify(img)
         now = time.time()
+        self.screen, self.screen_t = screen, now
+        if screen is None and not self.battle_fn() and now - self.last_unknown_save > 15:
+            self.last_unknown_save = now          # незнакомые экраны вне боя - на проверку
+            if len(os.listdir(DBG_DIR)) < 200:
+                cv2.imwrite(os.path.join(DBG_DIR, time.strftime("%H%M%S_unknown.jpg")), cv2.resize(img, (960, 540)))
         if screen != self.last_screen:
             self.log(f"МЕНЮ: экран {screen or 'незнакомый'} (совпадение {score:.2f})")
             self.last_screen = screen
         if screen is None:
             self.unknown_since = self.unknown_since or now
-            if self.allow_back and now - self.unknown_since > 12 and self.backs < 3 and now - self.last_tap > 4:
+            if self.allow_back and not self.battle_fn() and now - self.unknown_since > 12 and self.backs < 3 and now - self.last_tap > 4:
                 cv2.imwrite(os.path.join(DBG_DIR, time.strftime("%H%M%S_unknown.jpg")), cv2.resize(img, (960, 540)))
                 self.dev.keyevent(4)            # «Назад»
                 self.backs += 1
@@ -127,3 +140,25 @@ class MenuNavigator:
             self.tap(pos[0], pos[1], screen, img)
             self.prev_tapped = screen
         return screen
+
+
+    # ---------- фоновый поток: ADB медленный, бой не должен его ждать ----------
+    def run_forever(self, enabled_fn):
+        def loop():
+            while not self.stop:
+                try:
+                    if enabled_fn():
+                        self.step()
+                    else:
+                        img = self.screenshot()      # всё равно следим за экраном - для блокировки клавиш
+                        if img is not None:
+                            self.screen, self.screen_t = self.classify(img)[0], time.time()
+                except Exception as e:
+                    self.log(f"МЕНЮ: ошибка {e}")
+                    self.dev = None
+                time.sleep(1.5)
+        threading.Thread(target=loop, daemon=True).start()
+
+    def menu_now(self, max_age=3.0):
+        """Сейчас точно меню (лобби/итоги/подбор)? Тогда никаких клавиш."""
+        return self.screen in MENU_SCREENS and time.time() - self.screen_t < max_age
