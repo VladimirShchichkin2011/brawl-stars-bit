@@ -14,7 +14,7 @@
   "gadget_range": 0.1,
   "gadget_every": 3.0,
   "hyper_every": 3.0,
-  "wander_change": 2.5,
+  "wander_change": 3.5,
   "gas_radius": 0.15,
   "gas_danger": 0.07,
   "gas_target_block": 0.04,
@@ -34,5 +34,11 @@
   "confirm_dist": 0.05,
   "attack_conf": 0.45,
   "auto_menus": true,
-  "max_matches": 0
+  "max_matches": 0,
+  "super_finish_hp": 0.4,
+  "super_engage_hp": 0.75,
+  "blast_min_hp": 0.3,
+  "enemy_bar_full": 0.042,
+  "low_hp_weight": 0.8,
+  "super_type": "jump"
 }

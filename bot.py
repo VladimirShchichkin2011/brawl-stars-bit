@@ -1,4 +1,4 @@
-"""Brawl Stars bot v4.1 (Эль Примо / Шелли, правила + настройки из config.json).
+"""Brawl Stars bot v4.2 (Эль Примо / Шелли, правила + настройки из config.json).
 
 Видит игру через YOLO (models/bs_v1.pt) + цветовую маску ядовитого газа.
 Жмёт клавиши BlueStacks: WASD, Space - атака, E - супер, F - гаджет, Q - гиперзаряд.
@@ -10,6 +10,8 @@
   * все числа - в config.json, файл перечитывается на лету (его будет править LLM-тактик);
   * status.json (раз в секунду) и matches.jsonl (итог каждого матча) - данные для тактика.
 
+v4.2: (1) обход препятствий «вдоль стены» с памятью тупиков вместо случайных рывков;
+(2) видит здоровье врагов: добивает раненых, супер - по здоровью цели (добить / не тратить зря).
 v4.1: клавиши жмутся ТОЛЬКО в подтверждённом бою (свой боец виден >=60% кадров за 1.5 с
 и ADB не видит лобби/итоги/подбор) - раньше WASD на экранах меню нажимали кнопки
 раскладки BlueStacks и уводили в Brawl Pass. Меню обрабатываются в фоновом потоке.
@@ -61,7 +63,7 @@ DEFAULT_CFG = {
     "gadget_range": 0.10,
     "gadget_every": 3.0,
     "hyper_every": 3.0,
-    "wander_change": 2.5,
+    "wander_change": 3.5,
     "gas_radius": 0.15,          # газ ближе этого - учитываем при движении
     "gas_danger": 0.07,          # газ ближе этого - бросаем всё и убегаем
     "gas_target_block": 0.04,    # цель, у которой газ ближе этого, игнорируем
@@ -76,6 +78,12 @@ DEFAULT_CFG = {
     "retreat_min_time": 2.5,
     "confirm_dist": 0.05,        # цель подтверждена, если и в прошлом кадре рядом была такая же
     "attack_conf": 0.45,
+    "super_type": "jump",        # jump - прыжок (Эдгар, Эль Примо), blast - мощный выстрел (Шелли)
+    "super_finish_hp": 0.40,     # враг слабее этого - суперим, чтобы добить
+    "super_engage_hp": 0.75,     # прыжок в драку - только если у врага не больше этого (и у нас >= 50%)
+    "blast_min_hp": 0.30,        # мощный супер не тратим на почти мёртвого - добьём обычной атакой
+    "enemy_bar_full": 0.042,     # длина полной полоски врага (доли ширины)
+    "low_hp_weight": 0.8,        # насколько охотнее выбираем раненого врага, а не ближайшего
     "auto_menus": True,          # сам жмёт ИГРАТЬ / ИГРАТЬ СНОВА между матчами
     "max_matches": 0,            # остановиться после стольких матчей (0 - без ограничения)
     "stuck_window": 1.0,
@@ -271,7 +279,7 @@ class CameraMotion:
         return shift
 
 
-def my_hp_bar(img, box):
+def my_hp_bar(img, box, color="green"):
     """Зелёная полоска здоровья над своим бойцом -> (длина_пикс, (x, y)) или None.
     Полоска: несколько строк подряд, где самый длинный зелёный отрезок начинается в одной точке
     (левый край полоски чуть левее центра бойца) и почти одной длины. Ник так ровно не выстраивается."""
@@ -284,7 +292,11 @@ def my_hp_bar(img, box):
     if roi.size == 0:
         return None
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    g = (cv2.inRange(hsv, (24, 110, 130), (80, 255, 255)) > 0).astype(np.int8)
+    if color == "green":
+        g = cv2.inRange(hsv, (24, 110, 130), (80, 255, 255)) > 0
+    else:                                   # красная полоска врага
+        g = (cv2.inRange(hsv, (0, 130, 130), (7, 255, 255)) > 0) | (cv2.inRange(hsv, (172, 130, 130), (180, 255, 255)) > 0)
+    g = g.astype(np.int8)
     d = np.diff(np.pad(g, ((0, 0), (1, 1))), axis=1)
     runs = []
     for r in range(g.shape[0]):
@@ -313,6 +325,65 @@ def my_hp_bar(img, box):
     gb = max(groups, key=lambda g: len(g) * np.median([x[2] for x in g]))
     L = int(np.median([x[2] for x in gb]))
     return L, (gb[0][1], ry1 + gb[len(gb) // 2][0])
+
+
+class Steer:
+    """Обход препятствий «вдоль стены» (bug-алгоритм).
+    Упёрлись -> выбираем сторону обхода и держим её (никаких рывков туда-сюда), с каждым новым
+    упором отклоняемся сильнее; раз в ~0.8 с пробуем повернуть обратно к цели - так огибаем угол.
+    Тупики запоминаются в координатах карты (одометрия по сдвигу камеры), чтобы не лезть туда снова."""
+    def __init__(self):
+        self.side = 0
+        self.offset = 0.0
+        self.last_change = 0.0
+        self.last_relax = 0.0
+        self.goal = None
+        self.pref_side = random.choice([1, -1])
+        self.pos = [0.0, 0.0]
+        self.blocked = []          # (t, x, y, угол)
+
+    def odometry(self, cdx, cdy, me_dx, me_dy):
+        self.pos[0] += me_dx - cdx
+        self.pos[1] += me_dy - cdy
+
+    def _blocked_near(self, ang, w, now):
+        for t, x, y, a in self.blocked:
+            if now - t < 20 and math.hypot(x - self.pos[0], y - self.pos[1]) / w < 0.05 \
+                    and abs((ang - a + math.pi) % (2 * math.pi) - math.pi) < math.radians(35):
+                return True
+        return False
+
+    def on_stuck(self, ang, w, now):
+        self.blocked = [b for b in self.blocked if now - b[0] < 20][-40:] + [(now, self.pos[0], self.pos[1], ang)]
+        if self.side == 0:
+            # сторона, куда меньше известных тупиков; при равенстве - та, что выручила в прошлый раз
+            free = {s: sum(not self._blocked_near(self.goal + s * math.radians(o), w, now) for o in (60, 90, 120))
+                    for s in (1, -1)}
+            self.side = self.pref_side if free[1] == free[-1] else max(free, key=free.get)
+            self.offset = math.radians(70)
+        else:
+            self.offset += math.radians(35)
+            if self.offset > math.radians(165):          # с этой стороны не обойти - пробуем другую
+                self.side, self.offset = -self.side, math.radians(70)
+        self.last_change = self.last_relax = now
+
+    def heading(self, goal_ang, w, now):
+        if self.goal is None or abs((goal_ang - self.goal + math.pi) % (2 * math.pi) - math.pi) > math.radians(60):
+            if self.side:                                # цель сменилась - обход заново
+                self.side, self.offset = 0, 0.0
+        self.goal = goal_ang
+        if self.side and now - self.last_change > 1.0 and now - self.last_relax > 0.8:
+            self.offset -= math.radians(30)              # пробуем повернуть обратно к цели
+            self.last_relax = now
+            if self.offset <= 0:
+                self.pref_side, self.side, self.offset = self.side, 0, 0.0   # обошли
+        ang = goal_ang + self.side * self.offset
+        turn = self.side or self.pref_side
+        for _ in range(4):                               # известный тупик рядом - доворачиваем
+            if not self._blocked_near(ang, w, now):
+                break
+            ang += turn * math.radians(35)
+        return ang
 
 
 def move_keys(dx, dy):
@@ -369,7 +440,9 @@ def main():
     paused = False
     last = {"fire": 0, "super": 0, "gadget": 0, "hyper": 0, "status": 0, "wander": 0, "cfg": 0}
     wander_dir = (1.0, 0.0)
-    unstuck_until, unstuck_dir = 0, (0.0, 0.0)
+    steer = Steer()
+    prev_me = None
+    enemy_tracks = []        # [x, y, t, [(t, hp)]] - здоровье врагов, сглаженное по кадрам
     motion = []              # (t, cam_dx, cam_dy, me_x, me_y, moving)
     no_me_since = None
     box_track = None         # [x, y, t] - последний ящик, который ломали
@@ -475,6 +548,41 @@ def main():
                 retreat_until = now                              # восстановились - снова в бой
         retreating = now < retreat_until
 
+        # --- одометрия: где мы на карте ---
+        if mes and prev_me is not None:
+            steer.odometry(cdx, cdy, mx - prev_me[0], my - prev_me[1])
+        elif cam_ok:
+            steer.odometry(cdx, cdy, 0.0, 0.0)
+        prev_me = (mx, my) if mes else None
+
+        # --- здоровье врагов (полоска над головой, медиана за 0.5 с по каждому врагу) ---
+        new_tracks = []
+        for d in enemies:
+            ex, ey = center(d)
+            tr = None
+            for t_ in enemy_tracks:
+                if math.hypot(ex - (t_[0] + cdx), ey - (t_[1] + cdy)) / w < 0.06:
+                    tr = t_
+                    break
+            if tr is None:
+                tr = [ex, ey, now, []]
+            else:
+                enemy_tracks.remove(tr)
+                tr[0], tr[1], tr[2] = ex, ey, now
+            bar = my_hp_bar(img, d[2:6], "red")
+            if bar and bar[0] / w <= 0.06:
+                tr[3].append((now, min(1.0, bar[0] / w / cfg["enemy_bar_full"])))
+            tr[3] = [v for v in tr[3] if now - v[0] < 0.5]
+            new_tracks.append(tr)
+        enemy_tracks = new_tracks
+
+        def enemy_hp(d):
+            ex, ey = center(d)
+            for t_ in enemy_tracks:
+                if abs(t_[0] - ex) < 1 and abs(t_[1] - ey) < 1 and t_[3]:
+                    return float(np.median([v for _, v in t_[3]]))
+            return None
+
         # --- газ ---
         gx, gy, gmask = gas_points(img, hud, (mx, my), cfg["gas_self_excl"], cfg["gas_min_blob"])
         gas_min, gas_push = 9.9, (0.0, 0.0)
@@ -572,7 +680,14 @@ def main():
                 match["max_enemies"] = max(match["max_enemies"], len(enemies))
             tgt_dist = None
             if enemies_ok and cfg["mode"] != "farm" or (enemies_ok and not boxes_ok):
-                tgt = min(enemies_ok, key=lambda d: math.hypot(center(d)[0] - mx, center(d)[1] - my))
+                def dist_(d):
+                    return math.hypot(center(d)[0] - mx, center(d)[1] - my) / w
+                near_ = [d for d in enemies_ok if dist_(d) < R * 2.2]
+                if near_:      # рядом несколько - берём того, кого проще добить
+                    tgt = min(near_, key=lambda d: dist_(d) / R + cfg["low_hp_weight"] * (enemy_hp(d) if enemy_hp(d) is not None else 0.7))
+                else:
+                    tgt = min(enemies_ok, key=dist_)
+                ehp = enemy_hp(tgt)
                 tx, ty = center(tgt)
                 dx, dy = tx - mx, ty - my
                 tgt_dist = math.hypot(dx, dy) / w
@@ -594,15 +709,24 @@ def main():
                     if tgt_dist < R and now - last["fire"] > cfg["fire_every"]:
                         keys.tap("space")
                         last["fire"] = now
-                    # супер: у Эль Примо - прыжок, чтобы догнать врага; у Шелли - выстрел вблизи
-                    if cfg["super_min"] <= tgt_dist <= cfg["super_max"] and now - last["super"] > cfg["super_every"]:
+                    # супер по здоровью цели
+                    in_reach = cfg["super_min"] <= tgt_dist <= cfg["super_max"]
+                    if cfg["super_type"] == "jump":
+                        if ehp is None:
+                            use_super = in_reach
+                        else:          # прыгаем добить раненого или в драку с не слишком здоровым
+                            use_super = in_reach and (ehp <= cfg["super_finish_hp"] or
+                                                      (ehp <= cfg["super_engage_hp"] and (hp is None or hp >= 0.5)))
+                    else:              # мощный выстрел: не тратим на того, кого добьёт обычная атака
+                        use_super = tgt_dist <= cfg["super_max"] and (ehp is None or ehp >= cfg["blast_min_hp"])
+                    if use_super and now - last["super"] > cfg["super_every"]:
+                        if now - last["hyper"] > cfg["hyper_every"]:
+                            keys.tap("q"); last["hyper"] = now        # гиперзаряд - вместе с супером
                         aim_at(rect, tx, ty)
                         keys.tap("e"); last["super"] = now
-                    if tgt_dist < max(R, cfg["super_max"]) and now - last["hyper"] > cfg["hyper_every"]:
-                        keys.tap("q"); last["hyper"] = now
                     if tgt_dist < cfg["gadget_range"] and now - last["gadget"] > cfg["gadget_every"]:
                         keys.tap("f"); last["gadget"] = now
-                state += f" d={tgt_dist:.2f}"
+                state += f" d={tgt_dist:.2f}" + (f" ehp={ehp:.2f}" if ehp is not None else "")
             elif boxes_ok:
                 tgt = min(boxes_ok, key=lambda d: math.hypot(center(d)[0] - mx, center(d)[1] - my))
                 tx, ty = center(tgt)
@@ -616,7 +740,8 @@ def main():
                     keys.tap("space"); last["fire"] = now
             else:
                 if now - last["wander"] > cfg["wander_change"]:
-                    a = random.uniform(0, 2 * math.pi)
+                    # плавный поворот вместо разворота на 180 - меньше хождения туда-сюда
+                    a = math.atan2(wander_dir[1], wander_dir[0]) + random.choice([1, -1]) * math.radians(random.uniform(30, 100))
                     wander_dir = (math.cos(a), math.sin(a))
                     last["wander"] = now
                 state, move = "wander", wander_dir
@@ -674,18 +799,21 @@ def main():
             motion.append((now, cdx, cdy, mx, my, moving, cam_ok))
             motion = [p for p in motion if now - p[0] < cfg["stuck_window"]]
             if (len(motion) > 4 and all(p[5] for p in motion) and sum(p[6] for p in motion) >= 0.8 * len(motion)
-                    and now - motion[0][0] > cfg["stuck_window"] * 0.8 and now > unstuck_until):
+                    and now - motion[0][0] > cfg["stuck_window"] * 0.8):
                 cam_sum = (sum(p[1] for p in motion[1:]), sum(p[2] for p in motion[1:]))
                 me_shift = (motion[-1][3] - motion[0][3], motion[-1][4] - motion[0][4])
                 world = math.hypot(me_shift[0] - cam_sum[0], me_shift[1] - cam_sum[1]) / w
                 if world < cfg["stuck_min_move"]:
-                    a = math.atan2(move[1], move[0]) + random.choice([1, -1]) * random.uniform(1.2, 2.0)
-                    unstuck_dir, unstuck_until = (math.cos(a), math.sin(a)), now + 0.7
+                    steer.on_stuck(math.atan2(move[1], move[0]), w, now)
                     motion.clear()
                     if match:
                         match["stuck"] += 1
-            if now < unstuck_until and not state.startswith("ESCAPE"):
-                move, state = unstuck_dir, state + " unstuck"
+            # курс с учётом обхода препятствий
+            if move != (0.0, 0.0):
+                ang = steer.heading(math.atan2(move[1], move[0]), w, now)
+                move = (math.cos(ang), math.sin(ang))
+                if steer.side:
+                    state += f" obhod{'R' if steer.side > 0 else 'L'}{math.degrees(steer.offset):.0f}"
 
         keys.set_move(move_keys(*move) if active else set())
 
