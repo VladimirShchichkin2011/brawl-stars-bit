@@ -11,6 +11,7 @@
   * los(a, b)    - есть ли прямая видимость (не стреляем в стену).
 """
 import math
+import time
 
 import cv2
 import numpy as np
@@ -25,9 +26,12 @@ class ObstacleMap:
         self.walk = None          # маска проходимости на картинке SW
         self.s = 1.0
         self.prev_ang = None
+        self.side = 0             # сторона обхода, которую держим (не дёргаемся влево-вправо)
+        self.side_until = 0.0
+        self.side_since = 0.0
 
     # ---------- построение маски ----------
-    def update(self, img, me_xy, boxes, now, hud_top=0.13):
+    def update(self, img, me_xy, boxes, now, hud_top=0.13, gas=None):
         h, w = img.shape[:2]
         s = SW / w
         self.s, self.w = s, w
@@ -43,6 +47,13 @@ class ObstacleMap:
             ring = (r > 0.035 * W) & (r < 0.10 * W)
             for (x1, y1, x2, y2) in boxes:
                 ring[int(y1 * s):int(y2 * s) + 1, int(x1 * s):int(x2 * s) + 1] = False
+            gas_ok = gas is not None and gas.shape == ring.shape
+            if gas_ok:
+                # пол в газе другого цвета - по нему пол не учим, иначе чистый пол покажется стеной
+                g_ring = ring & (gas > 0)
+                ring &= gas == 0
+                if g_ring.sum() > ring.sum():
+                    ring[:] = False
             samples = lab[ring]
             if len(samples) > 60:
                 if len(samples) > 600:
@@ -67,6 +78,8 @@ class ObstacleMap:
         walk = d < 18
         hsv = cv2.cvtColor(sm, cv2.COLOR_BGR2HSV)
         walk |= cv2.inRange(hsv, (35, 90, 40), (85, 255, 170)) > 0          # кусты
+        if gas is not None and gas.shape == walk.shape:
+            walk |= cv2.dilate(gas, np.ones((5, 5), np.uint8)) > 0           # в газе стен не видно - не выдумываем
         walk[: int(H * hud_top)] = True                                      # интерфейс сверху
         walk[int(H * 0.72):, : int(W * 0.18)] = True                         # джойстик слева
         walk[int(H * 0.62):, int(W * 0.68):] = True                          # кнопки справа
@@ -122,27 +135,42 @@ class ObstacleMap:
         walls = sum(self._is_wall(x0 + (x1 - x0) * t / n, y0 + (y1 - y0) * t / n) for t in range(3, n - 2))
         return walls / max(1, n - 5) < 0.2
 
-    def heading(self, me_xy, goal_ang, goal_dist, look=0.20):
+    def heading(self, me_xy, goal_ang, goal_dist, look=0.20, now=None):
         """Курс к цели в обход видимых преград (упрощённое «векторное поле»).
-        Прямо свободно - идём прямо. Нет - выбираем ближайшее к цели свободное направление,
-        чуть предпочитая прошлый курс (чтобы не дёргаться)."""
+        Прямо свободно - идём прямо. Нет - выбираем ближайшее к цели свободное направление.
+        Сторону обхода (слева/справа от стены) держим ~1.5 с: раньше она менялась каждый кадр,
+        и боец топтался у стены туда-сюда."""
+        now = time.time() if now is None else now
         if self.walk is None:
             return goal_ang, False
         need = min(goal_dist, 0.06)
         if self.free(me_xy, goal_ang, need + 0.01) >= need:
             self.prev_ang = goal_ang
+            if now > self.side_until - 1.0:      # прямо свободно уже какое-то время - обход закончен
+                self.side = 0
             return goal_ang, False
-        best, best_sc = goal_ang, -9.0
+        committed = self.side and now < self.side_until
+        best, best_sc, best_sd = goal_ang, -9.0, 0
         for k in range(32):
             a = goal_ang + (k - 16) * math.pi / 16
             fr = self.free(me_xy, a, look)
             if fr < 0.04:
                 continue
-            sc = math.cos(a - goal_ang) + 0.6 * fr / look
+            diff = (a - goal_ang + math.pi) % (2 * math.pi) - math.pi
+            sd = 0 if abs(diff) < 1e-6 else (1 if diff > 0 else -1)
+            sc = math.cos(diff) + 0.6 * fr / look
             if self.prev_ang is not None and abs((a - self.prev_ang + math.pi) % (2 * math.pi) - math.pi) < math.radians(25):
                 sc += 0.25
+            if committed and sd == -self.side:
+                # другая сторона - только если на нашей совсем глухо (или обходим уже очень долго)
+                sc -= 2.5 if now - self.side_since < 6.0 else 0.9
             if sc > best_sc:
-                best, best_sc = a, sc
+                best, best_sc, best_sd = a, sc, sd
+        if best_sd:
+            if best_sd != self.side:
+                self.side = best_sd
+                self.side_since = now
+            self.side_until = now + 1.5
         self.prev_ang = best
         return best, True
 

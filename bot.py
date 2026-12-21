@@ -1,4 +1,4 @@
-"""Brawl Stars bot v5 (Эль Примо / Шелли, правила + настройки из config.json).
+"""Brawl Stars bot v5.1 (Эль Примо / Шелли, правила + настройки из config.json).
 
 Видит игру через YOLO (models/bs_v1.pt) + цветовую маску ядовитого газа.
 Жмёт клавиши BlueStacks: WASD, Space - атака, E - супер, F - гаджет, Q - гиперзаряд.
@@ -10,6 +10,13 @@
   * все числа - в config.json, файл перечитывается на лету (его будет править LLM-тактик);
   * status.json (раз в секунду) и matches.jsonl (итог каждого матча) - данные для тактика.
 
+v5.1: (1) газ: направление выхода ищется лучами по маске газа (раньше обход стен разворачивал
+бойца обратно в газ - пол в газе другого цвета и казался стеной); из газа уходим с запасом и не
+идём к целям, путь к которым идёт через газ; (2) у стен держит одну сторону обхода, а к цели,
+до которой 4 с не получается дойти, временно не идёт - больше не топчется туда-сюда;
+(3) ящик бьёт и при неуверенной детекции (раньше стоял рядом и ждал); (4) отступление - только если
+здоровье низкое 0.4 с подряд (одиночная ошибка полоски не считается), а если без видимых врагов
+здоровье падает - не стоит, а уходит от места, где последний раз видел врага.
 v5: видит преграды (obstacles.py: цвет пола вокруг ног -> маска стен), обходит их по картинке,
 не стреляет сквозь стены; дуэль - один враг и у него меньше здоровья, чем у нас -> добиваем, а не бежим;
 место в матче читается с экрана итогов (OCR) -> results.jsonl, процент побед - stats.bat.
@@ -46,8 +53,8 @@ from live_view import find_bluestacks, client_rect
 from menus import MenuNavigator
 from obstacles import ObstacleMap
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
-MODEL = os.path.join(ROOT, "models", "bs_v1.pt")
+ROOT = os.environ.get("BS_ROOT") or os.path.dirname(os.path.abspath(__file__))  # общая папка бота (задаёт приложение)
+MODEL = os.environ.get("BS_MODEL") or os.path.join(ROOT, "models", "bs_v1.pt")  # модель YOLO (выбирается в приложении)
 LOG = os.path.join(ROOT, "bot_log.txt")
 CFG_PATH = os.path.join(ROOT, "config.json")
 STATUS_PATH = os.path.join(ROOT, "status.json")
@@ -72,7 +79,10 @@ DEFAULT_CFG = {
     "wander_change": 3.5,
     "gas_radius": 0.15,          # газ ближе этого - учитываем при движении
     "gas_danger": 0.07,          # газ ближе этого - бросаем всё и убегаем
-    "gas_target_block": 0.04,    # цель, у которой газ ближе этого, игнорируем
+    "gas_target_block": 0.06,    # цель, у которой газ ближе этого (или путь к ней через газ), игнорируем
+    "gas_exit_margin": 0.04,     # вышли из газа - отходим ещё на столько, только потом снова к целям
+    "give_up_time": 4.0,         # к цели не удаётся подойти столько секунд - на время её бросаем
+    "retreat_confirm": 0.4,      # здоровье должно быть низким столько секунд подряд, чтобы отступить
     "gas_self_excl": 0.06,       # вокруг себя газ не ищем (кольцо под бойцом зелёное)
     "gas_min_blob": 120,         # минимальный размер облака газа (пикс. на картинке 320 px)
     "pickup_time": 2.0,          # сколько секунд идём за кубком после сломанного ящика
@@ -280,6 +290,54 @@ def gas_points(img, hud_top, me_xy=None, me_excl=0.06, min_blob=60):
     return xs.astype(np.float32) * k, ys.astype(np.float32) * k, m
 
 
+def gas_ray(gm, w, me, ang, r0, max_d, hud_y):
+    """Луч от себя по маске газа: (где начинается газ, сколько идти до чистого места).
+    Всё в долях ширины кадра. Край экрана и полоса интерфейса - «не знаем»: ни газ, ни чистое место."""
+    H, W = gm.shape
+    k = W / w
+    c, sn = math.cos(ang), math.sin(ang)
+    step = 2.0 / k
+    need = 0.03 * w
+    r, hit, exit_d, run, run_start = r0 * w, None, None, 0.0, None
+    while r <= max_d * w:
+        x, y = int((me[0] + c * r) * k), int((me[1] + sn * r) * k)
+        if 0 <= x < W and hud_y <= y < H:
+            if gm[y, x]:
+                if hit is None:
+                    hit = r / w
+                run, run_start = 0.0, None
+            else:
+                if run_start is None:
+                    run_start = r
+                run += step
+                if exit_d is None and run >= need:
+                    exit_d = (run_start - r0 * w) / w
+        r += step
+    return (hit if hit is not None else max_d), (exit_d if exit_d is not None else max_d)
+
+
+def gas_escape(gm, w, me, r0, away, hud_y, steer, om, feet, prev, now):
+    """Куда бежать из газа: кратчайший путь до чистого места, подальше от основной массы газа,
+    не в известный тупик и не в видимую стену."""
+    best, best_c = None, 1e9
+    away_ang = math.atan2(away[1], away[0]) if away != (0.0, 0.0) else None
+    for i in range(24):
+        a = i * math.pi / 12
+        hit, ex = gas_ray(gm, w, me, a, r0, 0.35, hud_y)
+        c = 3.0 * ex - 1.0 * min(hit, 0.3)
+        if away_ang is not None:
+            c -= 0.5 * math.cos(a - away_ang)
+        if steer._blocked_near(a, w, now):
+            c += 3.0                     # тут уже упирались - туда нельзя
+        if om.walk is not None and om.free(feet, a, 0.05) < 0.03:
+            c += 1.5                     # видимая стена
+        if prev is not None and abs((a - prev + math.pi) % (2 * math.pi) - math.pi) < math.radians(30):
+            c -= 0.2                     # не дёргаемся между почти равными вариантами
+        if c < best_c:
+            best, best_c = a, c
+    return best
+
+
 class CameraMotion:
     """Сдвиг карты между кадрами (phase correlation). Камера держит бойца в центре,
     поэтому реальное движение бойца ~ сдвиг карты + сдвиг бойца на экране."""
@@ -378,6 +436,8 @@ class Steer:
         return False
 
     def on_stuck(self, ang, w, now):
+        if self.goal is None:
+            self.goal = ang
         self.blocked = [b for b in self.blocked if now - b[0] < 20][-40:] + [(now, self.pos[0], self.pos[1], ang)]
         if self.side == 0:
             # сторона, куда меньше известных тупиков; при равенстве - та, что выручила в прошлый раз
@@ -482,6 +542,14 @@ def main():
     hp_hist = []             # (t, доля здоровья)
     hp_full = None
     retreat_until = 0
+    low_hp_since = None      # с какого момента здоровье ниже порога отступления
+    escaping = False         # уходим из газа (с запасом, а не до самой границы)
+    escape_ang = None
+    escape_hold = None       # [угол, до_когда, сторона] - упёрлись при бегстве из газа: идём вдоль стены
+    ignore = []              # [x, y, до_когда] - цели, к которым не смогли подойти
+    prog = None              # [x, y, лучшее_расстояние, когда_было, [(t, x, y) где были]] - продвигаемся ли к цели
+    last_enemy = None        # [x, y, t] - где последний раз видели врага
+    last_act = time.time()   # когда последний раз что-то делали (двигались / жали кнопки)
     prev_enemies, prev_boxes = [], []
     match = None             # статистика текущего матча
     frames, t_fps, fps = 0, time.time(), 0.0
@@ -546,12 +614,14 @@ def main():
         enemies = [d for d in enemies if math.hypot(center(d)[0] - mx, center(d)[1] - my) / w > cfg["self_enemy_dist"]]
 
         # --- подтверждение целей: была рядом в прошлом кадре (с учётом сдвига карты) ---
-        def confirmed(d, prev):
+        def confirmed(d, prev, min_conf):
             x, y = center(d)
-            return d[1] >= cfg["attack_conf"] and any(
+            return d[1] >= min_conf and any(
                 math.hypot(x - (px + cdx), y - (py + cdy)) / w < cfg["confirm_dist"] for px, py in prev)
-        enemies_conf = [d for d in enemies if confirmed(d, prev_enemies)]
-        boxes_conf = [d for d in boxes if confirmed(d, prev_boxes)]
+        enemies_conf = [d for d in enemies if confirmed(d, prev_enemies, cfg["attack_conf"])]
+        # ящик не стреляет в ответ: бьём при любой уверенности модели (когда стоим на ящике, он
+        # частично закрыт нами и уверенность падает - раньше из-за этого стояли рядом и ждали)
+        boxes_conf = [d for d in boxes if confirmed(d, prev_boxes, cfg["conf"])]
         prev_enemies = [center(d) for d in enemies]
         prev_boxes = [center(d) for d in boxes]
 
@@ -570,7 +640,12 @@ def main():
             # резкий урон: сравниваем медианы (было 2 с назад vs сейчас), одиночные выбросы не считаются
             old = [v for t_, v in hp_hist if cfg["hp_burst_window"] - 0.6 < now - t_ <= cfg["hp_burst_window"]]
             burst = len(old) >= 2 and float(np.median(old)) - hp >= cfg["hp_burst_drop"]
-            if hp <= cfg["hp_retreat"] or burst:
+            if hp <= cfg["hp_retreat"]:
+                low_hp_since = low_hp_since or now
+            else:
+                low_hp_since = None
+            low_ok = low_hp_since is not None and now - low_hp_since >= cfg["retreat_confirm"]
+            if low_ok or burst:
                 if now > retreat_until and match:
                     match["retreats"] += 1
                 retreat_until = max(retreat_until, now + cfg["retreat_min_time"])
@@ -627,11 +702,11 @@ def main():
             feet = (mx, mes[0][5] - 0.15 * (mes[0][5] - mes[0][3]))
         else:
             feet = (mx, my)
-        om.update(img, feet, [d[2:6] for d in dets], now, hud)
-
         # --- газ ---
         gx, gy, gmask = gas_points(img, hud, (mx, my), cfg["gas_self_excl"], cfg["gas_min_blob"])
-        gas_min, gas_push = 9.9, (0.0, 0.0)
+        gas_hud_y = int(gmask.shape[0] * hud)
+        gas_r0 = cfg["gas_self_excl"] + 0.005
+        gas_min, gas_push, gas_away = 9.9, (0.0, 0.0), (0.0, 0.0)
         if len(gx):
             dx, dy = mx - gx, my - gy
             dist = np.hypot(dx, dy) / w
@@ -641,14 +716,44 @@ def main():
                 wgt = 1.0 / np.maximum(dist[near], 0.02) ** 2
                 gas_push = norm((float((dx[near] / (dist[near] * w) * wgt).sum()),
                                  float((dy[near] / (dist[near] * w) * wgt).sum())))
+            far = dist < 0.5                          # куда в целом отступает газ (вся масса)
+            if far.any():
+                wgt = 1.0 / np.maximum(dist[far], 0.02)
+                gas_away = norm((float((dx[far] / (dist[far] * w) * wgt).sum()),
+                                 float((dy[far] / (dist[far] * w) * wgt).sum())))
+
+        om.update(img, feet, [d[2:6] for d in dets], now, hud, gmask)
 
         def in_gas(x, y):
+            """Цель в газе или у самого газа, либо дорога к ней идёт через газ."""
             if not len(gx):
                 return False
-            return float((np.hypot(gx - x, gy - y) / w).min()) < cfg["gas_target_block"]
+            if float((np.hypot(gx - x, gy - y) / w).min()) < cfg["gas_target_block"]:
+                return True
+            d_ = math.hypot(x - mx, y - my) / w
+            if d_ <= gas_r0:
+                return False
+            hit, _ = gas_ray(gmask, w, (mx, my), math.atan2(y - my, x - mx), gas_r0, d_, gas_hud_y)
+            return hit < d_
 
-        enemies_ok = [d for d in enemies if not in_gas(*center(d))]
-        boxes_ok = [d for d in boxes if not in_gas(*center(d))]
+        # точки на карте сдвигаются вместе с картой
+        for ig in ignore:
+            ig[0] += cdx; ig[1] += cdy
+        ignore = [ig for ig in ignore if now < ig[2]]
+        if prog:
+            prog[0] += cdx; prog[1] += cdy
+        if last_enemy:
+            last_enemy[0] += cdx; last_enemy[1] += cdy
+        if enemies:
+            ne = min(enemies, key=lambda d: math.hypot(center(d)[0] - mx, center(d)[1] - my))
+            last_enemy = [*center(ne), now]
+
+        def ignored(d):
+            x, y = center(d)
+            return any(math.hypot(x - ig[0], y - ig[1]) / w < 0.07 for ig in ignore)
+
+        enemies_ok = [d for d in enemies if not in_gas(*center(d)) and not ignored(d)]
+        boxes_ok = [d for d in boxes if not in_gas(*center(d)) and not ignored(d)]
 
         # окно предпросмотра «bot» иногда забирает фокус себе - возвращаем его BlueStacks
         fg = user32.GetForegroundWindow()
@@ -808,7 +913,7 @@ def main():
             if pickup:
                 pd = math.hypot(pickup[0] - mx, pickup[1] - my) / w
                 close_enemy = tgt_dist is not None and state.startswith(("fight", "chase")) and tgt_dist < R * 1.5
-                if now > pickup[2] or pd < 0.025:
+                if now > pickup[2] or pd < 0.025 or in_gas(pickup[0], pickup[1]):
                     pickup = None
                 elif not close_enemy:
                     state, move = f"pickup d={pd:.2f}", (pickup[0] - mx, pickup[1] - my)
@@ -828,7 +933,16 @@ def main():
                     side = 1 if int(now * 2) % 2 == 0 else -1
                     move = (move[0] - move[1] * 0.35 * side, move[1] + move[0] * 0.35 * side)
                 elif not state.startswith("pickup"):
-                    move = (0.0, 0.0)               # врагов не видно - стоим и восстанавливаемся
+                    old_hp = [v for t_, v in hp_hist if 0.8 < now - t_ <= 1.4]
+                    hurt = hp is not None and old_hp and float(np.median(old_hp)) - hp > 0.06
+                    if hurt:
+                        # врагов не видно, а здоровье падает - бьют из куста: не стоим, уходим
+                        if last_enemy and now - last_enemy[2] < 6:
+                            move = norm((mx - last_enemy[0], my - last_enemy[1]))
+                        else:
+                            move = wander_dir
+                    else:
+                        move = (0.0, 0.0)           # врагов не видно и не бьют - стоим и восстанавливаемся
                 state = f"RETREAT hp={hp:.2f}" if hp is not None else "RETREAT"
                 target = None
             elif match and hp is not None:
@@ -836,10 +950,24 @@ def main():
 
             # --- газ важнее всего ---
             if gas_min < cfg["gas_danger"]:
+                escaping = True
+            elif gas_min > cfg["gas_danger"] + cfg["gas_exit_margin"]:
+                escaping = False                   # отошли с запасом - можно снова к целям
+            if escaping:
+                if escape_hold and now < escape_hold[1]:
+                    escape_ang = escape_hold[0]
+                else:
+                    escape_ang = gas_escape(gmask, w, (mx, my), gas_r0, gas_away, gas_hud_y, steer, om, feet,
+                                            escape_ang, now)
                 state = f"ESCAPE GAS g={gas_min:.2f}"
-                move = gas_push
+                move = (math.cos(escape_ang), math.sin(escape_ang))
+                target = None
                 if match:
                     match["gas_time"] += dt
+            else:
+                escape_ang = escape_hold = None
+            if escaping:
+                pass
             elif gas_push != (0.0, 0.0) and move != (0.0, 0.0):
                 mv = norm(move)
                 dot = mv[0] * gas_push[0] + mv[1] * gas_push[1]
@@ -853,30 +981,97 @@ def main():
             # --- застревание: по сдвигу карты, а не по позиции на экране ---
             moving = bool(move_keys(*move)) and active
             motion.append((now, cdx, cdy, mx, my, moving, cam_ok))
-            motion = [p for p in motion if now - p[0] < cfg["stuck_window"]]
-            if (len(motion) > 4 and all(p[5] for p in motion) and sum(p[6] for p in motion) >= 0.8 * len(motion)
-                    and now - motion[0][0] > cfg["stuck_window"] * 0.8):
+            sw = cfg["stuck_window"] * (0.5 if escaping else 1.0)     # в газе каждая секунда дорога
+            motion = [p for p in motion if now - p[0] < sw]
+            if (len(motion) > 3 and all(p[5] for p in motion) and sum(p[6] for p in motion) >= 0.8 * len(motion)
+                    and now - motion[0][0] > sw * 0.8):
                 cam_sum = (sum(p[1] for p in motion[1:]), sum(p[2] for p in motion[1:]))
                 me_shift = (motion[-1][3] - motion[0][3], motion[-1][4] - motion[0][4])
                 world = math.hypot(me_shift[0] - cam_sum[0], me_shift[1] - cam_sum[1]) / w
-                if world < cfg["stuck_min_move"]:
+                if world < cfg["stuck_min_move"] * (0.6 if escaping else 1.0):
                     steer.on_stuck(math.atan2(move[1], move[0]), w, now)
+                    if escaping:
+                        a0 = math.atan2(move[1], move[0])
+                        if escape_hold and now < escape_hold[1] + 1.0:
+                            side = escape_hold[2]                  # та же сторона, доворачиваем сильнее
+                            na = escape_hold[0] + side * math.radians(45)
+                        else:                                       # сторона, где газ кончается быстрее
+                            ex = {sd: gas_ray(gmask, w, (mx, my), a0 + sd * math.pi / 2, gas_r0, 0.35, gas_hud_y)[1]
+                                  for sd in (1, -1)}
+                            side = min(ex, key=ex.get)
+                            na = a0 + side * math.pi / 2
+                        escape_hold = [na, now + 0.8, side]
                     motion.clear()
                     if match:
                         match["stuck"] += 1
-            # обход ВИДИМЫХ преград по картинке
-            if move != (0.0, 0.0):
+            # --- не можем дойти до цели (стена, вода) - на время бросаем её, а не топчемся ---
+            goal_d = math.hypot(target[0] - mx, target[1] - my) / w if target else None
+            far_enough = goal_d is not None and goal_d > (R * 0.8 if state.startswith(("chase", "fight")) else 0.06)
+            if not escaping and not retreating and far_enough and move != (0.0, 0.0) \
+                    and state.startswith(("chase", "box", "pickup", "fight-обход")):
+                if prog and math.hypot(target[0] - prog[0], target[1] - prog[1]) / w < 0.08:
+                    prog[0], prog[1] = target
+                    prog[4].append((now, steer.pos[0], steer.pos[1]))
+                    prog[4] = [q for q in prog[4] if now - q[0] < cfg["give_up_time"]]
+                    # топчемся на пятачке (а не обходим стену - при обходе мы перемещаемся, хоть и не к цели)
+                    spread = max(math.hypot(q[1] - steer.pos[0], q[2] - steer.pos[1]) for q in prog[4]) / w
+                    if goal_d < prog[2] - 0.02:
+                        prog[2], prog[3] = goal_d, now
+                    elif (now - prog[3] > cfg["give_up_time"] and spread < 0.07) or now - prog[3] > 10.0:
+                        ignore.append([target[0], target[1], now + 8.0])
+                        log(f"Не могу подойти к цели ({state.split()[0]}) - топчусь на месте, пока ищу другую")
+                        if state.startswith("pickup"):
+                            pickup = None
+                        prog = None
+                        a = math.atan2(move[1], move[0]) + math.pi + random.uniform(-0.8, 0.8)
+                        wander_dir = (math.cos(a), math.sin(a))
+                        last["wander"] = now
+                else:
+                    prog = [target[0], target[1], goal_d, now, [(now, steer.pos[0], steer.pos[1])]]
+            else:
+                prog = None
+
+            # обход ВИДИМЫХ преград по картинке (в газе цвета пола неверные - там не используем)
+            if move != (0.0, 0.0) and not escaping:
                 gdist = math.hypot(target[0] - mx, target[1] - my) / w if target else 0.2
-                vang, detour = om.heading(feet, math.atan2(move[1], move[0]), gdist)
+                vang, detour = om.heading(feet, math.atan2(move[1], move[0]), gdist, now=now)
                 if detour:
                     move = (math.cos(vang), math.sin(vang))
                     state += " вид-обход"
-            # курс с учётом обхода препятствий (если всё же упёрлись в то, чего не увидели)
-            if move != (0.0, 0.0):
+            # курс с учётом обхода препятствий (если всё же упёрлись в то, чего не увидели);
+            # при бегстве из газа тупики уже учтены в выборе направления
+            if move != (0.0, 0.0) and not escaping:
                 ang = steer.heading(math.atan2(move[1], move[0]), w, now)
                 move = (math.cos(ang), math.sin(ang))
                 if steer.side:
                     state += f" obhod{'R' if steer.side > 0 else 'L'}{math.degrees(steer.offset):.0f}"
+            # последняя проверка: что бы ни решили обходы, в газ не заходим
+            if move != (0.0, 0.0) and not escaping and gas_min < cfg["gas_radius"]:
+                a0 = math.atan2(move[1], move[0])
+                safe = None
+                for off in [0] + [s_ * k_ * 15 for k_ in range(1, 13) for s_ in (1, -1)]:
+                    a = a0 + math.radians(off)
+                    hit, _ = gas_ray(gmask, w, (mx, my), a, gas_r0, 0.12, gas_hud_y)
+                    if hit >= 0.10:
+                        safe = a
+                        break
+                if safe is None:
+                    safe = gas_escape(gmask, w, (mx, my), gas_r0, gas_away, gas_hud_y, steer, om, feet, None, now)
+                if abs((safe - a0 + math.pi) % (2 * math.pi) - math.pi) > 1e-3:
+                    move = (math.cos(safe), math.sin(safe))
+                    state += " мимо-газа"
+
+            # --- ничего не делаем дольше 2.5 с (не отступаем, не ждём восстановления) - шевелимся ---
+            if active and not retreating and (move_keys(*move) or now - last["fire"] < 1.0):
+                last_act = now
+            if active and not retreating and now - last_act > 2.5 and not move_keys(*move):
+                if box_track and now - box_track[2] < 2 and math.hypot(box_track[0] - mx, box_track[1] - my) / w < R:
+                    if now - last["fire"] > cfg["fire_every"]:
+                        keys.tap("space"); last["fire"] = now    # стоим у ящика - бьём его
+                    move = (box_track[0] - mx, box_track[1] - my)
+                else:
+                    move = wander_dir
+                state += " шевелюсь"
 
         keys.set_move(move_keys(*move) if active else set())
 

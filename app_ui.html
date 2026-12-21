@@ -226,7 +226,7 @@ async function refresh() {
 function init() {
   inited = true;
   version.innerHTML = S.versions.map(v => `<option value="${v.id}">${v.id}</option>`).join("") || `<option value="">bot.py</option>`;
-  if (S.versions.some(v => v.id === "v5")) version.value = "v5";
+  if (S.versions.length) version.value = S.versions[S.versions.length - 1].id;   // самая новая
   version.onchange = () => verInfo.textContent = (S.versions.find(v => v.id === version.value) || {}).info || ""; version.onchange();
   yolo.innerHTML = S.yolo_models.map(m => `<option>${m}</option>`).join("");
   brawlers.innerHTML = S.brawlers.map(b => `<span class="chip" data-id="${b.id}">${b.name}</span>`).join("");
