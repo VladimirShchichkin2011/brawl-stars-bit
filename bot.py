@@ -1,4 +1,4 @@
-"""Brawl Stars bot v5.2 (Эль Примо / Шелли, правила + настройки из config.json).
+"""Brawl Stars bot v5.3 (Эль Примо / Шелли, правила + настройки из config.json).
 
 Видит игру через YOLO (models/bs_v1.pt) + цветовую маску ядовитого газа.
 Жмёт клавиши BlueStacks: WASD, Space - атака, E - супер, F - гаджет, Q - гиперзаряд.
@@ -10,6 +10,13 @@
   * все числа - в config.json, файл перечитывается на лету (его будет править LLM-тактик);
   * status.json (раз в секунду) и matches.jsonl (итог каждого матча) - данные для тактика.
 
+v5.3: (1) клавиши жмутся только в ПОДТВЕРЖДЁННОМ бою: кроме своего бойца на экране должна быть
+надпись «Осталось бойцов/команд» или таймер матча (OCR в фоне). В командном лобби бойцы тоже стоят
+на экране - раньше бот принимал лобби за бой и жал WASD, а раскладка BlueStacks тыкала кнопки меню;
+(2) приоритеты в команде: сначала враги, которые бьют союзника, потом ближние; за далёкими врагами
+от команды не убегаем; (3) меню (menus.py): «ИГРАТЬ» в лобби - раз в 20 с (в команде лобби остаётся,
+пока лидер не запустит - частые нажатия переключали «готов»), «Назад» - только после матча,
+незнакомые экраны сохраняются в debug/unknown/ (по ним можно сделать новые кнопки).
 v5.2: следует за союзником (дуо/трио): если врагов нет, держится рядом с ближайшим союзником
 (не дальше ally_far), по пути ломает только ящики рядом; союзника не видно - идёт туда, где видел его
 последний раз; при отступлении уходит к союзнику. Выключается в config: "follow_ally": false.
@@ -45,6 +52,8 @@ import json
 import math
 import os
 import random
+import re
+import threading
 import time
 
 import cv2
@@ -85,6 +94,7 @@ DEFAULT_CFG = {
     "gas_target_block": 0.06,    # цель, у которой газ ближе этого (или путь к ней через газ), игнорируем
     "gas_exit_margin": 0.04,     # вышли из газа - отходим ещё на столько, только потом снова к целям
     "give_up_time": 4.0,
+    "hud_gate": True,            # бой = свой боец + надпись «Осталось ...»/таймер сверху (false - только по бойцу)
     "follow_ally": True,         # держаться рядом с союзником (в соло-режиме союзников нет - ни на что не влияет)
     "ally_near": 0.07,           # ближе к союзнику не подходим (не толкаемся)
     "ally_far": 0.15,            # дальше - догоняем
@@ -346,6 +356,55 @@ def gas_escape(gm, w, me, r0, away, hud_y, steer, om, feet, prev, now):
     return best
 
 
+# ---------------- подтверждение боя по надписи сверху ----------------
+_CYR = str.maketrans("осталнкмерхвуьбцдОСТАЛНКМЕРХВУЬБЦД", "octanhkmepxbyb6udOCTANHKMEPXBYB6UD")
+HUD_LEFT = re.compile(r"(oc?ta[nh]?oc|octa|ta[nh]oc|komah|6oiu|6oui|left)")   # «Осталось бойцов/команд» (OCR путает кириллицу с латиницей)
+HUD_TIMER = re.compile(r"^\d[:;.]\d\d$")                                       # таймер матча 2:46
+
+
+class HudWatcher:
+    """В фоне читает верх экрана: в бою там «Осталось бойцов: 7» (шоудаун) или таймер (3 на 3).
+    В лобби, на итогах и в подборе этого нет - значит, клавиши там не жмём, даже если YOLO видит бойца."""
+    def __init__(self):
+        self.ok_t = 0.0
+        self.frame = None
+        self.engine = None
+        self.err = None
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+            self.engine = RapidOCR()
+        except Exception as e:                  # нет OCR - проверка выключается, работаем как раньше
+            self.err = str(e)
+            return
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def check(self, img):
+        h, w = img.shape[:2]
+        k = 960 / w * 1.5
+        for name, (x1, x2, y1, y2) in (("left", (0, .45, 0, .16)), ("center", (.35, .65, 0, .13))):
+            crop = cv2.resize(img[int(y1 * h):int(y2 * h), int(x1 * w):int(x2 * w)], None, fx=k, fy=k)
+            r, _ = self.engine(crop)
+            for t in (x[1] for x in (r or [])):
+                if name == "left" and HUD_LEFT.search(t.translate(_CYR).lower().replace(" ", "")):
+                    return True
+                if name == "center" and HUD_TIMER.match(t.strip()):
+                    return True
+        return False
+
+    def _loop(self):
+        while True:
+            img, self.frame = self.frame, None
+            if img is None:
+                time.sleep(0.2)
+                continue
+            try:
+                if self.check(img):
+                    self.ok_t = time.time()
+            except Exception:
+                pass
+            time.sleep(0.3)
+
+
 class CameraMotion:
     """Сдвиг карты между кадрами (phase correlation). Камера держит бойца в центре,
     поэтому реальное движение бойца ~ сдвиг карты + сдвиг бойца на экране."""
@@ -535,6 +594,12 @@ def main():
     me_seen = []             # (t, виден ли свой боец)
     battle_ok = False
     battle_lost_since = time.time()
+    hudw = HudWatcher() if cfg["hud_gate"] else None
+    if hudw and hudw.engine is None:
+        log(f"Нет OCR ({hudw.err}) - бой определяю только по своему бойцу")
+        hudw = None
+    last_hud_feed = 0.0
+    last_hud_warn = 0.0
 
     paused = False
     last = {"fire": 0, "super": 0, "gadget": 0, "hyper": 0, "status": 0, "wander": 0, "cfg": 0}
@@ -792,11 +857,21 @@ def main():
         me_seen = [p_ for p_ in me_seen if now - p_[0] < 1.5]
         menu_now = bool(nav) and nav.menu_now()
         seen_frac = sum(v for _, v in me_seen) / len(me_seen)
+        # надпись боя: проверяем, пока бой не подтверждён, а в бою - раз в ~3 с, чтобы держать подтверждение
+        if hudw and mes and now - last_hud_feed > (0.8 if not battle_ok else 3.0) and now - hudw.ok_t > 2.5:
+            hudw.frame = img
+            last_hud_feed = now
+        hud_fresh = hudw is None or now - hudw.ok_t < 8.0
+        hud_alive = hudw is None or now - hudw.ok_t < 20.0
         if menu_now:
             battle_ok = False
         elif not battle_ok and len(me_seen) >= 4 and seen_frac >= 0.6:
-            battle_ok = True
-        elif battle_ok and len(me_seen) >= 4 and seen_frac < 0.2:
+            if hud_fresh:
+                battle_ok = True
+            elif now - last_hud_warn > 30:
+                last_hud_warn = now
+                log("Вижу бойца, но сверху нет «Осталось ...»/таймера - это лобби или меню, клавиши не жму")
+        elif battle_ok and ((len(me_seen) >= 4 and seen_frac < 0.2) or not hud_alive):
             battle_ok = False
         if battle_ok:
             battle_lost_since = now
@@ -857,21 +932,34 @@ def main():
             ally_goal = None
             if cfg["follow_ally"] and ally_track and not in_gas(ally_track[0], ally_track[1]):
                 ally_goal = (ally_track[0], ally_track[1])
-            if enemies_ok and cfg["mode"] != "farm" or (enemies_ok and not boxes_ok):
-                def dist_(d):
-                    return math.hypot(center(d)[0] - mx, center(d)[1] - my) / w
-                near_ = [d for d in enemies_ok if dist_(d) < R * 2.2]
-                if near_:      # рядом несколько - берём того, кого проще добить
-                    tgt = min(near_, key=lambda d: dist_(d) / R + cfg["low_hp_weight"] * (enemy_hp(d) if enemy_hp(d) is not None else 0.7))
+            def dist_(d):
+                return math.hypot(center(d)[0] - mx, center(d)[1] - my) / w
+
+            def ally_d(d):
+                return math.hypot(center(d)[0] - ally_goal[0], center(d)[1] - ally_goal[1]) / w
+            enemies_t = enemies_ok
+            if ally_goal is not None:
+                # в команде: деремся рядом с собой или рядом с союзником, за далёкими не убегаем
+                enemies_t = [d for d in enemies_ok if dist_(d) < 0.30 or ally_d(d) < 0.25]
+            if enemies_t and cfg["mode"] != "farm" or (enemies_t and not boxes_ok):
+                if ally_goal is not None:
+                    # приоритет: тот, кто бьёт союзника (рядом с ним), потом раненый, потом ближний
+                    tgt = min(enemies_t, key=lambda d: dist_(d) / R
+                              + cfg["low_hp_weight"] * (enemy_hp(d) if enemy_hp(d) is not None else 0.7)
+                              - (1.0 if ally_d(d) < 0.15 else 0.0))
                 else:
-                    tgt = min(enemies_ok, key=dist_)
+                    near_ = [d for d in enemies_t if dist_(d) < R * 2.2]
+                    if near_:      # рядом несколько - берём того, кого проще добить
+                        tgt = min(near_, key=lambda d: dist_(d) / R + cfg["low_hp_weight"] * (enemy_hp(d) if enemy_hp(d) is not None else 0.7))
+                    else:
+                        tgt = min(enemies_t, key=dist_)
                 ehp = enemy_hp(tgt)
                 tx, ty = center(tgt)
                 dx, dy = tx - mx, ty - my
                 tgt_dist = math.hypot(dx, dy) / w
                 target = (tx, ty)
                 if tgt_dist > R * cfg["chase_factor"]:
-                    state, move = "chase", (dx, dy)
+                    state, move = ("chase" if ally_goal is None or ally_d(tgt) >= 0.15 else "chase-защита"), (dx, dy)
                 else:
                     side = 1 if int(now) % 2 == 0 else -1
                     if cfg["fight_style"] == "stick":      # танк: давим вплотную, чуть смещаясь

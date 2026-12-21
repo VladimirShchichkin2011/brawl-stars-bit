@@ -5,8 +5,12 @@
   * лобби:          ИГРАТЬ
   * итоги матча:    ИГРАТЬ СНОВА
   * подбор игроков: ничего (ждём; красную «Выйти» не трогаем)
-  * незнакомый экран дольше 12 с: кнопка «Назад» Android (закрывает окна/итоги), не больше 3 раз подряд.
-Каждое нажатие и каждый незнакомый экран сохраняются в debug/menus/ для проверки.
+  * незнакомый экран дольше 12 с СРАЗУ ПОСЛЕ МАТЧА: кнопка «Назад» Android (закрывает окна/итоги),
+    не больше 3 раз подряд. В лобби «Назад» не жмём - в команде это может выкинуть из неё.
+  * «ИГРАТЬ» в лобби - не чаще раза в 20 с: в команде лобби остаётся, пока лидер не запустит бой,
+    а частые нажатия переключали «готов / не готов».
+Нажатия сохраняются в debug/menus/ (только за последний матч), незнакомые экраны - в debug/unknown/
+(хранятся последние 40 - по ним можно добавить новые кнопки).
 """
 import json
 import os
@@ -17,9 +21,12 @@ import time
 import cv2
 import numpy as np
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.environ.get("BS_ROOT") or os.path.dirname(os.path.abspath(__file__))
 TPL_DIR = os.path.join(ROOT, "templates")
 DBG_DIR = os.path.join(ROOT, "debug", "menus")
+UNK_DIR = os.path.join(ROOT, "debug", "unknown")      # незнакомые экраны - не удаляются после матча
+RESULT_SCREENS = ("play_again", "result_exit", "spectator_exit")
+LOBBY_RETAP = 20.0                                      # «ИГРАТЬ» в лобби - не чаще раза в столько секунд
 RESULTS = os.path.join(ROOT, "results.jsonl")
 
 # имя: (файл шаблона, область поиска x1,y1,x2,y2 в координатах 1920x1080, куда нажимать)
@@ -60,6 +67,7 @@ class MenuNavigator:
         self.ocr_failed = False
         self.same = 0
         self.prev_tapped = None
+        self.last_result_t = 0.0     # когда последний раз видели экран итогов (после него «Назад» можно)
         os.makedirs(DBG_DIR, exist_ok=True)
 
     # ---------- ADB ----------
@@ -107,8 +115,16 @@ class MenuNavigator:
     def save(self, img, why):
         if not self.save_shots:
             return
-        os.makedirs(DBG_DIR, exist_ok=True)
-        cv2.imwrite(os.path.join(DBG_DIR, time.strftime(f"%H%M%S_{why}.jpg")), cv2.resize(img, (960, 540)))
+        d = UNK_DIR if why == "unknown" else DBG_DIR
+        os.makedirs(d, exist_ok=True)
+        cv2.imwrite(os.path.join(d, time.strftime(f"%m%d_%H%M%S_{why}.jpg")), cv2.resize(img, (960, 540)))
+        if d == UNK_DIR:                       # храним последние 40
+            files = sorted(f for f in os.listdir(d) if f.endswith(".jpg"))
+            for f in files[:-40]:
+                try:
+                    os.remove(os.path.join(d, f))
+                except OSError:
+                    pass
 
     # ---------- распознавание ----------
     def classify(self, img):
@@ -134,17 +150,19 @@ class MenuNavigator:
         self.screen, self.screen_t = screen, now
         if not self.place_done and screen in (None, "play_again", "result_exit"):
             self.read_place(img)
+        if screen in RESULT_SCREENS:
+            self.last_result_t = now
         if screen is None and not self.battle_fn() and now - self.last_unknown_save > 15:
             self.last_unknown_save = now          # незнакомые экраны вне боя - на проверку
-            if len(os.listdir(DBG_DIR)) < 200:
-                self.save(img, "unknown")
+            self.save(img, "unknown")
         if screen != self.last_screen:
             self.log(f"МЕНЮ: экран {screen or 'незнакомый'} (совпадение {score:.2f})")
             self.last_screen = screen
         if screen is None:
             self.unknown_since = self.unknown_since or now
-            if self.allow_back and not self.battle_fn() and now - self.unknown_since > 12 and self.backs < 3 and now - self.last_tap > 4:
-                self.save(img, "unknown")
+            after_match = now - self.last_result_t < 90      # «Назад» - только чтобы закрыть окна после матча
+            if (self.allow_back and after_match and not self.battle_fn() and now - self.unknown_since > 12
+                    and self.backs < 3 and now - self.last_tap > 4):
                 self.dev.keyevent(4)            # «Назад»
                 self.backs += 1
                 self.last_tap = now
@@ -156,6 +174,8 @@ class MenuNavigator:
         # одну и ту же кнопку жмём не чаще раза в 3 с, а если экран не меняется после 3 нажатий - раз в 15 с
         self.same = self.same + 1 if screen == self.prev_tapped else 0
         wait = 3 if self.same < 3 else 15
+        if screen == "lobby" and self.prev_tapped == "lobby":
+            wait = LOBBY_RETAP                 # нажали «ИГРАТЬ», а лобби осталось - ждём команду, не дёргаем
         if pos and now - self.last_tap > wait:
             self.tap(pos[0], pos[1], screen, img)
             self.prev_tapped = screen
