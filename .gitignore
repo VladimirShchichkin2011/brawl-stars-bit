@@ -20,3 +20,7 @@ config_history/
 debug/
 results.jsonl
 crash_log.txt
+app_*_out.txt
+app_error.txt
+.app_profile/
+config_history/

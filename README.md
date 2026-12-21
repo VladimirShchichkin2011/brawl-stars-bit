@@ -7,6 +7,10 @@ Experimental bot that plays Brawl Stars in the BlueStacks emulator on Windows.
 * **Control:** rule-based fighter (`bot.py`) that sends keyboard input to BlueStacks with SendInput scan codes.
   Tested with Shelly in the training ground.
 
+## App
+
+`BS Bot.bat` opens the control app (local server on 127.0.0.1 + Chrome app window): start/stop the bot and the commander, choose bot version (`versions/`), YOLO model, brawler, commander model, chat with the commander, win/loss statistics. `make_shortcut.bat` puts a desktop shortcut with the logo.
+
 ## Key mapping (BlueStacks)
 
 | Action | Key |

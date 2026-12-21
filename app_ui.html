@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>BS Bot</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect x='4' y='4' width='56' height='56' rx='14' fill='%23ffcc00'/%3E%3Cpath d='M36 10 L18 36 H30 L26 54 L46 26 H34 Z' fill='%23161a2b'/%3E%3C/svg%3E">
+<style>
+  :root {
+    --bg: #0f1220; --panel: #171b2e; --panel2: #1e2340; --line: #2b3157;
+    --text: #e8ebff; --muted: #8a91b8; --yellow: #ffcc00; --green: #3ddc84; --red: #ff5a6a; --blue: #4aa8ff; --purple: #a77bff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 "Segoe UI", system-ui, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; gap: 16px; padding: 14px 22px; background: linear-gradient(90deg, #1a1f3a, #121528);
+           border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 5; }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .brand h1 { margin: 0; font-size: 22px; letter-spacing: 1px; font-weight: 800; }
+  .brand h1 span { color: var(--yellow); }
+  .brand small { display: block; color: var(--muted); font-size: 12px; margin-top: -2px; }
+  .pills { display: flex; gap: 8px; margin-left: 18px; }
+  .pill { padding: 4px 10px; border-radius: 999px; background: var(--panel2); color: var(--muted); font-size: 12px; border: 1px solid var(--line); }
+  .pill.on { color: #0b2a17; background: var(--green); border-color: var(--green); font-weight: 600; }
+  .grow { flex: 1; }
+  button { font: inherit; border: 0; border-radius: 10px; padding: 9px 16px; cursor: pointer; font-weight: 600; color: #121528; background: var(--yellow); }
+  button:hover { filter: brightness(1.08); }
+  button.ghost { background: var(--panel2); color: var(--text); border: 1px solid var(--line); }
+  button.red { background: var(--red); color: white; }
+  button.green { background: var(--green); color: #0b2a17; }
+  button:disabled { opacity: .45; cursor: default; }
+  nav { display: flex; gap: 4px; padding: 0 22px; background: #121528; border-bottom: 1px solid var(--line); }
+  nav a { padding: 12px 16px; color: var(--muted); text-decoration: none; border-bottom: 2px solid transparent; cursor: pointer; font-weight: 600; }
+  nav a.active { color: var(--text); border-bottom-color: var(--yellow); }
+  main { padding: 20px 22px; }
+  .tab { display: none; } .tab.active { display: block; }
+  .grid { display: grid; grid-template-columns: 360px 1fr; gap: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px; }
+  .card h3 { margin: 0 0 12px; font-size: 13px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
+  label { display: block; color: var(--muted); font-size: 12px; margin: 10px 0 4px; }
+  select, input[type=text], input[type=password], input[type=number], textarea {
+    width: 100%; background: var(--panel2); color: var(--text); border: 1px solid var(--line); border-radius: 9px; padding: 8px 10px; font: inherit; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { padding: 7px 12px; border-radius: 9px; background: var(--panel2); border: 1px solid var(--line); cursor: pointer; font-weight: 600; color: var(--text); }
+  .chip.sel { background: var(--yellow); color: #121528; border-color: var(--yellow); }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .stack > * + * { margin-top: 16px; }
+  .log { background: #0b0e19; border: 1px solid var(--line); border-radius: 10px; padding: 10px; height: 360px; overflow: auto;
+         font: 12px/1.45 Consolas, "Cascadia Mono", monospace; white-space: pre-wrap; color: #c9cff5; }
+  .kv { display: grid; grid-template-columns: 120px 1fr; gap: 6px 10px; font-size: 13px; }
+  .kv div:nth-child(odd) { color: var(--muted); }
+  .hpbar { height: 10px; background: #0b0e19; border-radius: 6px; overflow: hidden; border: 1px solid var(--line); }
+  .hpbar i { display: block; height: 100%; background: var(--green); width: 0; transition: width .3s; }
+  .big { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; }
+  .big .card { text-align: center; }
+  .big b { display: block; font-size: 30px; font-weight: 800; }
+  .big span { color: var(--muted); font-size: 12px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  .place { display: inline-block; min-width: 28px; text-align: center; padding: 2px 6px; border-radius: 6px; font-weight: 700; }
+  .w { background: var(--yellow); color: #121528; } .t { background: var(--green); color: #0b2a17; } .l { background: #3a2030; color: var(--red); }
+  .chat { display: flex; flex-direction: column; height: 520px; }
+  .msgs { flex: 1; overflow: auto; padding: 6px; display: flex; flex-direction: column; gap: 8px; }
+  .msg { max-width: 82%; padding: 9px 12px; border-radius: 12px; white-space: pre-wrap; }
+  .msg.user { align-self: flex-end; background: var(--blue); color: #06182c; }
+  .msg.assistant { align-self: flex-start; background: var(--panel2); border: 1px solid var(--line); }
+  .msg.sys { align-self: center; background: transparent; color: var(--muted); font-size: 12px; }
+  .toast { position: fixed; right: 20px; bottom: 20px; background: var(--panel2); border: 1px solid var(--line); padding: 10px 14px; border-radius: 10px; display: none; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <svg width="44" height="44" viewBox="0 0 64 64" aria-label="логотип">
+      <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffe066"/><stop offset="1" stop-color="#ffb300"/></linearGradient></defs>
+      <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#g)"/>
+      <rect x="4" y="4" width="56" height="56" rx="14" fill="none" stroke="#161a2b" stroke-width="3"/>
+      <circle cx="22" cy="24" r="5" fill="#161a2b"/><circle cx="42" cy="24" r="5" fill="#161a2b"/>
+      <path d="M36 30 L24 46 H32 L29 56 L42 38 H34 Z" fill="#161a2b"/>
+    </svg>
+    <div><h1>BS <span>BOT</span></h1><small>бот + командир для Brawl Stars</small></div>
+  </div>
+  <div class="pills"><span id="pBot" class="pill">бот: выкл</span><span id="pCmd" class="pill">командир: выкл</span><span id="pBr" class="pill">боец: —</span></div>
+  <div class="grow"></div>
+  <button class="green" onclick="startAll()">▶ Запустить всё</button>
+  <button class="ghost" onclick="stopAll()">■ Остановить всё</button>
+</header>
+<nav>
+  <a data-tab="bot" class="active">Бот</a>
+  <a data-tab="cmd">Командир</a>
+  <a data-tab="stats">Статистика</a>
+</nav>
+<main>
+  <!-- ===== БОТ ===== -->
+  <section id="bot" class="tab active">
+    <div class="grid">
+      <div class="stack">
+        <div class="card">
+          <h3>Запуск</h3>
+          <label>Версия бота</label>
+          <select id="version"></select>
+          <div id="verInfo" class="hint"></div>
+          <label>Модель зрения (YOLO)</label>
+          <select id="yolo"></select>
+          <label>Боец</label>
+          <div id="brawlers" class="chips"></div>
+          <div class="hint">Выбери того, кем играешь в игре — от этого зависит дистанция и тактика.</div>
+          <label>Остановиться после матчей (0 — играть без конца)</label>
+          <input id="maxm" type="number" min="0" value="0" onchange="setMax()">
+          <div class="row" style="margin-top:14px">
+            <button id="btnBot" class="green" style="flex:1" onclick="toggleBot()">▶ Запустить бота</button>
+          </div>
+          <div class="hint">Во время игры не трогай мышь и клавиатуру. Стоп — F9 или кнопка здесь.</div>
+        </div>
+        <div class="card">
+          <h3>Сейчас в игре</h3>
+          <div class="kv">
+            <div>Состояние</div><div id="sState">—</div>
+            <div>Здоровье</div><div><div class="hpbar"><i id="sHp"></i></div></div>
+            <div>Враги</div><div id="sEn">—</div>
+            <div>Газ</div><div id="sGas">—</div>
+            <div>Режим</div><div id="sMode">—</div>
+            <div>FPS</div><div id="sFps">—</div>
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Журнал бота</h3>
+        <div id="botLog" class="log"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===== КОМАНДИР ===== -->
+  <section id="cmd" class="tab">
+    <div class="grid">
+      <div class="stack">
+        <div class="card">
+          <h3>Модель командира</h3>
+          <label>Адрес OpenWebUI</label>
+          <input id="baseUrl" type="text" placeholder="https://...">
+          <label>Модель</label>
+          <div class="row"><select id="llm"></select><button class="ghost" onclick="loadModels()" title="обновить список">⟳</button></div>
+          <div id="llmHint" class="hint"></div>
+          <label>API-ключ (хранится только у тебя в api_key.txt)</label>
+          <input id="apiKey" type="password" placeholder="оставь пустым, чтобы не менять">
+          <div class="row" style="margin-top:12px"><button class="ghost" style="flex:1" onclick="saveCmd()">Сохранить</button></div>
+        </div>
+        <div class="card">
+          <h3>Командир в бою</h3>
+          <div class="hint">Раз в 5 секунд выбирает режим, после матчей подстраивает настройки, откатывает неудачные изменения.</div>
+          <div class="row" style="margin-top:12px"><button id="btnCmd" class="green" style="flex:1" onclick="toggleCmd()">▶ Запустить командира</button></div>
+          <label>Режим вручную</label>
+          <select id="mode" onchange="setMode()"><option value="auto">auto — обычный</option><option value="aggressive">aggressive — давить</option><option value="defensive">defensive — осторожно</option><option value="farm">farm — ящики</option></select>
+        </div>
+      </div>
+      <div class="stack">
+        <div class="card chat">
+          <h3>Чат с командиром</h3>
+          <div id="msgs" class="msgs"><div class="msg sys">Спроси, как идут дела, или попроси изменить поведение: «играй агрессивнее», «убегай раньше».</div></div>
+          <div class="row" style="margin-top:10px">
+            <input id="chatIn" type="text" placeholder="Написать командиру..." onkeydown="if(event.key==='Enter')sendChat()">
+            <button onclick="sendChat()">Отправить</button>
+          </div>
+        </div>
+        <div class="card"><h3>Журнал командира</h3><div id="cmdLog" class="log" style="height:180px"></div></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===== СТАТИСТИКА ===== -->
+  <section id="stats" class="tab">
+    <div class="row" style="margin-bottom:12px">
+      <select id="stBr" style="max-width:220px" onchange="renderStats()"></select>
+      <div class="hint">Победа — 1 место. Топ-4 — плюс к кубкам. Поражение — 5–10 место.</div>
+    </div>
+    <div class="big">
+      <div class="card"><b id="kN">0</b><span>матчей</span></div>
+      <div class="card"><b id="kW" style="color:var(--yellow)">0</b><span>побед (1 место)</span></div>
+      <div class="card"><b id="kT" style="color:var(--green)">0%</b><span>топ-4</span></div>
+      <div class="card"><b id="kL" style="color:var(--red)">0</b><span>поражений (5–10)</span></div>
+      <div class="card"><b id="kA">—</b><span>среднее место</span></div>
+    </div>
+    <div class="grid" style="grid-template-columns: 1fr 1fr; margin-top:16px">
+      <div class="card"><h3>Места</h3><svg id="chart" width="100%" height="260" viewBox="0 0 520 260"></svg></div>
+      <div class="card"><h3>Последние матчи</h3><div style="max-height:260px;overflow:auto"><table id="recent"></table></div></div>
+    </div>
+    <div class="card" style="margin-top:16px"><h3>По бойцам</h3><table id="byBr"></table></div>
+  </section>
+</main>
+<div id="toast" class="toast"></div>
+
+<script>
+const H = {"X-BSBOT": "1", "Content-Type": "application/json"};
+const api = (p, body) => fetch(p, body === undefined ? {headers: H} : {method: "POST", headers: H, body: JSON.stringify(body)}).then(r => r.json());
+let S = null, STATS = null, chatHist = [], selBrawler = null, inited = false;
+
+document.querySelectorAll("nav a").forEach(a => a.onclick = () => {
+  document.querySelectorAll("nav a").forEach(x => x.classList.toggle("active", x === a));
+  document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.id === a.dataset.tab));
+  if (a.dataset.tab === "stats") loadStats();
+});
+function toast(t) { const e = document.getElementById("toast"); e.textContent = t; e.style.display = "block"; clearTimeout(e._t); e._t = setTimeout(() => e.style.display = "none", 2600); }
+function esc(s) { return String(s ?? "").replace(/[&<>]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;"}[c])); }
+
+async function refresh() {
+  try { S = await api("/api/state"); } catch (e) { return; }
+  if (!inited) init();
+  const br = S.brawlers.find(b => b.id === S.config.brawler);
+  pBot.textContent = "бот: " + (S.bot.running ? "работает" : "выкл"); pBot.classList.toggle("on", S.bot.running);
+  pCmd.textContent = "командир: " + (S.commander.running ? "работает" : "выкл"); pCmd.classList.toggle("on", S.commander.running);
+  pBr.textContent = "боец: " + (br ? br.name : (S.config.brawler || "—"));
+  btnBot.textContent = S.bot.running ? "■ Остановить бота" : "▶ Запустить бота"; btnBot.className = S.bot.running ? "red" : "green";
+  btnCmd.textContent = S.commander.running ? "■ Остановить командира" : "▶ Запустить командира"; btnCmd.className = S.commander.running ? "red" : "green";
+  selBrawler = S.config.brawler;
+  document.querySelectorAll("#brawlers .chip").forEach(c => c.classList.toggle("sel", c.dataset.id === selBrawler));
+  if (document.activeElement !== mode) mode.value = S.config.mode || "auto";
+  const st = S.status || {}, fresh = S.status_age !== null && S.status_age < 5 && S.bot.running;
+  sState.textContent = fresh ? (st.state || "—") : (S.bot.running ? "запускается..." : "бот не запущен");
+  sHp.style.width = (fresh && st.hp != null ? Math.round(st.hp * 100) : 0) + "%";
+  sHp.style.background = st.hp < 0.4 ? "var(--red)" : "var(--green)";
+  sEn.textContent = fresh ? `${st.enemies ?? 0} (ящики: ${st.boxes ?? 0})` : "—";
+  sGas.textContent = fresh ? (st.gas_nearest == null ? "далеко" : st.gas_nearest) : "—";
+  sMode.textContent = S.config.mode || "—"; sFps.textContent = fresh ? st.fps : "—";
+}
+function init() {
+  inited = true;
+  version.innerHTML = S.versions.map(v => `<option value="${v.id}">${v.id}</option>`).join("") || `<option value="">bot.py</option>`;
+  if (S.versions.some(v => v.id === "v5")) version.value = "v5";
+  version.onchange = () => verInfo.textContent = (S.versions.find(v => v.id === version.value) || {}).info || ""; version.onchange();
+  yolo.innerHTML = S.yolo_models.map(m => `<option>${m}</option>`).join("");
+  brawlers.innerHTML = S.brawlers.map(b => `<span class="chip" data-id="${b.id}">${b.name}</span>`).join("");
+  document.querySelectorAll("#brawlers .chip").forEach(c => c.onclick = async () => {
+    const r = await api("/api/brawler", {brawler: c.dataset.id}); toast(r.ok ? "Боец: " + c.textContent : (r.error || "ошибка")); refresh(); });
+  maxm.value = S.config.max_matches || 0;
+  baseUrl.value = S.cmd.base_url || ""; llm.innerHTML = `<option>${esc(S.cmd.model)}</option>`;
+  llmHint.textContent = S.cmd.key_set ? "Ключ сохранён." : "Ключа нет — вставь API-ключ из OpenWebUI.";
+  loadModels(true);
+}
+async function toggleBot() {
+  const r = S.bot.running ? await api("/api/bot/stop", {}) : await api("/api/bot/start", {version: version.value, yolo: yolo.value});
+  toast("Бот " + (r.msg || r.error || "")); setTimeout(refresh, 400);
+}
+async function toggleCmd() {
+  const r = S.commander.running ? await api("/api/commander/stop", {}) : await api("/api/commander/start", {});
+  toast("Командир " + (r.msg || r.error || "")); setTimeout(refresh, 400);
+}
+async function startAll() {
+  if (!S.bot.running) await api("/api/bot/start", {version: version.value, yolo: yolo.value});
+  if (!S.commander.running) await api("/api/commander/start", {});
+  toast("Бот и командир запущены"); setTimeout(refresh, 400);
+}
+async function stopAll() {
+  if (S.bot.running) await api("/api/bot/stop", {});
+  if (S.commander.running) await api("/api/commander/stop", {});
+  toast("Всё остановлено"); setTimeout(refresh, 400);
+}
+async function setMax() { await api("/api/config", {max_matches: +maxm.value || 0}); toast("Сохранено"); }
+async function setMode() { await api("/api/config", {mode: mode.value}); toast("Режим: " + mode.value); }
+async function loadModels(silent) {
+  const r = await api("/api/models");
+  if (r.error) { if (!silent) toast("Список моделей: " + r.error); llmHint.textContent = "Не удалось получить список моделей: " + r.error; return; }
+  const cur = S.cmd.model;
+  llm.innerHTML = r.models.map(m => `<option value="${esc(m.id)}">${esc(m.name)}${m.name !== m.id ? " (" + esc(m.id) + ")" : ""}</option>`).join("");
+  if (r.models.some(m => m.id === cur)) llm.value = cur;
+  llmHint.textContent = `Доступно моделей: ${r.models.length}. ` + (S.cmd.key_set ? "Ключ сохранён." : "Ключа нет.");
+}
+async function saveCmd() {
+  const r = await api("/api/commander/settings", {base_url: baseUrl.value, model: llm.value, api_key: apiKey.value});
+  apiKey.value = ""; toast(r.ok ? "Сохранено. Перезапусти командира, если он работал." : r.error); refresh(); loadModels(true);
+}
+function addMsg(role, text) {
+  const d = document.createElement("div"); d.className = "msg " + role; d.textContent = text; msgs.appendChild(d); msgs.scrollTop = 1e9;
+}
+async function sendChat() {
+  const t = chatIn.value.trim(); if (!t) return; chatIn.value = "";
+  addMsg("user", t); const wait = document.createElement("div"); wait.className = "msg sys"; wait.textContent = "командир думает..."; msgs.appendChild(wait);
+  const r = await api("/api/chat", {history: chatHist, message: t}); wait.remove();
+  if (r.error) { addMsg("sys", "Ошибка: " + r.error); return; }
+  chatHist.push({role: "user", content: t}, {role: "assistant", content: r.reply});
+  addMsg("assistant", r.reply || "(пустой ответ)");
+  if (r.applied && Object.keys(r.applied).length) addMsg("sys", "Применил настройки: " + JSON.stringify(r.applied));
+}
+async function loadLogs() {
+  try {
+    const r = await api("/api/logs");
+    const bl = (r.bot || []).join("\n") + ((r.bot_out || []).some(l => /Error|Traceback/.test(l)) ? "\n\n--- вывод процесса ---\n" + r.bot_out.join("\n") : "");
+    const nearBottom = botLog.scrollTop + botLog.clientHeight > botLog.scrollHeight - 30;
+    botLog.textContent = bl || "Журнал пуст — бот ещё не запускался.";
+    if (nearBottom) botLog.scrollTop = 1e9;
+    cmdLog.textContent = (r.commander || []).join("\n") || "Командир ещё не запускался."; cmdLog.scrollTop = 1e9;
+  } catch (e) {}
+}
+async function loadStats() { STATS = await api("/api/stats"); renderStats(); }
+function renderStats() {
+  if (!STATS) return;
+  const keep = stBr.value;
+  stBr.innerHTML = `<option value="">Все бойцы</option>` + Object.keys(STATS.by).map(b => `<option value="${b}">${STATS.names[b] || b}</option>`).join("");
+  stBr.value = keep && STATS.by[keep] ? keep : "";
+  const a = stBr.value ? STATS.by[stBr.value] : STATS.all;
+  kN.textContent = a.n || 0; kW.textContent = a.wins || 0; kL.textContent = a.losses || 0;
+  kT.textContent = a.n ? Math.round(100 * a.top4 / a.n) + "%" : "0%"; kA.textContent = a.n ? a.avg : "—";
+  const hist = a.hist || new Array(10).fill(0), mx = Math.max(1, ...hist);
+  let svg = "";
+  hist.forEach((v, i) => {
+    const x = 20 + i * 50, h = Math.round(190 * v / mx), y = 220 - h, col = i === 0 ? "#ffcc00" : i < 4 ? "#3ddc84" : "#ff5a6a";
+    svg += `<rect x="${x}" y="${y}" width="34" height="${h}" rx="5" fill="${col}"/><text x="${x + 17}" y="244" fill="#8a91b8" font-size="13" text-anchor="middle">${i + 1}</text>`;
+    if (v) svg += `<text x="${x + 17}" y="${y - 6}" fill="#e8ebff" font-size="13" text-anchor="middle">${v}</text>`;
+  });
+  chart.innerHTML = svg + `<line x1="10" y1="220" x2="510" y2="220" stroke="#2b3157"/>`;
+  const rec = STATS.recent.filter(r => !stBr.value || r.brawler === stBr.value);
+  recent.innerHTML = "<tr><th>Когда</th><th>Боец</th><th>Место</th></tr>" + rec.map(r => {
+    const c = r.place === 1 ? "w" : r.place <= 4 ? "t" : "l";
+    return `<tr><td>${esc((r.t || "").slice(5, 16))}</td><td>${esc(STATS.names[r.brawler] || r.brawler)}</td><td><span class="place ${c}">${r.place}</span></td></tr>`;
+  }).join("") || "<tr><td>Пока нет матчей</td></tr>";
+  byBr.innerHTML = "<tr><th>Боец</th><th>Матчей</th><th>Побед</th><th>Топ-4</th><th>Поражений</th><th>Ср. место</th></tr>" +
+    Object.entries(STATS.by).map(([b, x]) => `<tr><td>${esc(STATS.names[b] || b)}</td><td>${x.n}</td><td>${x.wins}</td><td>${Math.round(100 * x.top4 / x.n)}%</td><td>${x.losses}</td><td>${x.avg}</td></tr>`).join("");
+}
+if (location.hash) { const t = document.querySelector(`nav a[data-tab="${location.hash.slice(1)}"]`); if (t) t.click(); setTimeout(() => scrollTo(0, 0), 50); }
+refresh(); loadLogs(); loadStats();
+setInterval(refresh, 1000); setInterval(loadLogs, 2000); setInterval(() => { if (stats.classList.contains("active")) loadStats(); }, 10000);
+</script>
+</body>
+</html>

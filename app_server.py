@@ -1,0 +1,408 @@
+"""BS Bot - приложение управления ботом.
+
+Маленький локальный сервер (только 127.0.0.1) + окно Chrome в режиме приложения.
+Всё управление здесь: запуск/остановка бота и командира, выбор версии бота, модели YOLO,
+бойца, модели командира, чат с командиром, статистика побед и поражений.
+Запуск: «BS Bot.bat» (или app.bat).
+"""
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+PORT = 8765
+PY = os.path.join(ROOT, "yolo-env", "Scripts", "python.exe")
+if not os.path.exists(PY):
+    PY = sys.executable.replace("pythonw.exe", "python.exe")
+CFG = os.path.join(ROOT, "config.json")
+CMD_CFG = os.path.join(ROOT, "commander.json")
+KEY = os.path.join(ROOT, "api_key.txt")
+HIST_DIR = os.path.join(ROOT, "config_history")
+CREATE_NO_WINDOW = 0x08000000
+
+VERSION_INFO = {
+    "v1": "Первая рабочая: Шелли, простые правила (после запуска кликни по BlueStacks)",
+    "v2.2": "Газ, кубки, прицельный супер (после запуска кликни по BlueStacks)",
+    "v3.1": "Видит своё здоровье, отступает, не бьёт воздух (после запуска кликни по BlueStacks)",
+    "v3.3": "Стартует сам, без упреждения",
+    "v4.3": "Сам жмёт ИГРАТЬ / ИГРАТЬ СНОВА / Выйти",
+    "v5": "Видит стены, дуэли, читает место в матче (самая новая)",
+}
+BRAWLER_NAMES = {"shelly": "Шелли", "edgar": "Эдгар", "el_primo": "Эль Примо"}
+KEEP_ON_SWITCH = ("mode", "auto_menus", "max_matches", "debug_shots", "preview_w")
+MODES = ["auto", "aggressive", "defensive", "farm"]
+BOUNDS = {
+    "chase_factor": (0.4, 1.2), "retreat_factor": (0.0, 0.8), "fire_every": (0.2, 1.0),
+    "gas_radius": (0.12, 0.40), "gas_danger": (0.06, 0.20), "wander_change": (1.0, 6.0),
+    "hp_retreat": (0.2, 0.6), "hp_resume": (0.5, 0.9), "super_finish_hp": (0.2, 0.6),
+    "super_engage_hp": (0.4, 1.0), "low_hp_weight": (0.0, 2.0),
+}
+
+
+# ---------------- файлы ----------------
+def jload(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def jsave(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def jlines(path):
+    if not os.path.exists(path):
+        return []
+    out = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            try:
+                out.append(json.loads(line))
+            except Exception:
+                pass
+    return out
+
+
+def tail(path, n=200):
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read().splitlines()[-n:]
+
+
+def save_config(cfg, why):
+    os.makedirs(HIST_DIR, exist_ok=True)
+    if os.path.exists(CFG):
+        shutil.copy(CFG, os.path.join(HIST_DIR, time.strftime("%Y%m%d_%H%M%S") + ".json"))
+    jsave(CFG, cfg)
+    with open(os.path.join(ROOT, "commander_log.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps({"t": time.strftime("%Y-%m-%d %H:%M:%S"), "event": "config_changed",
+                            "why": why}, ensure_ascii=False) + "\n")
+
+
+# ---------------- процессы ----------------
+class Proc:
+    def __init__(self, name):
+        self.name = name
+        self.p = None
+        self.out_path = os.path.join(ROOT, f"app_{name}_out.txt")
+        self.started = None
+        self.info = ""
+
+    def running(self):
+        return self.p is not None and self.p.poll() is None
+
+    def start(self, args, env_extra=None, info=""):
+        if self.running():
+            return False, "уже запущен"
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1", BS_ROOT=ROOT)
+        env.update(env_extra or {})
+        out = open(self.out_path, "w", encoding="utf-8")
+        self.p = subprocess.Popen([PY, "-u"] + args, cwd=ROOT, env=env, stdout=out, stderr=subprocess.STDOUT,
+                                  creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0)
+        self.started, self.info = time.time(), info
+        return True, "запущен"
+
+    def stop(self, graceful_key=None):
+        if not self.running():
+            return False, "не запущен"
+        if graceful_key and os.name == "nt":
+            try:                                   # бот сам выходит по F9 и отпускает все клавиши
+                import ctypes
+                u = ctypes.windll.user32
+                u.keybd_event(graceful_key, 0, 0, 0)
+                time.sleep(0.2)
+                u.keybd_event(graceful_key, 0, 2, 0)
+                for _ in range(30):
+                    if self.p.poll() is not None:
+                        return True, "остановлен"
+                    time.sleep(0.1)
+            except Exception:
+                pass
+        self.p.terminate()
+        return True, "остановлен (принудительно)"
+
+
+BOT, CMD = Proc("bot"), Proc("commander")
+
+
+# ---------------- командир: сервер моделей ----------------
+def cmd_settings():
+    c = jload(CMD_CFG, {})
+    return c.get("base_url", ""), c.get("model", ""), (open(KEY, encoding="utf-8").read().strip() if os.path.exists(KEY) else "")
+
+
+def llm_models():
+    base, _, key = cmd_settings()
+    req = urllib.request.Request(base.rstrip("/") + "/api/models", headers={"Authorization": f"Bearer {key}"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        data = json.loads(r.read().decode())
+    models = data.get("data", data) if isinstance(data, dict) else data
+    return [{"id": m.get("id"), "name": m.get("name") or m.get("id")} for m in models if isinstance(m, dict) and m.get("id")]
+
+
+def llm_chat(messages, timeout=60):
+    base, model, key = cmd_settings()
+    body = {"model": model, "messages": messages, "temperature": 0.3, "stream": False}
+    req = urllib.request.Request(base.rstrip("/") + "/api/chat/completions", data=json.dumps(body).encode(),
+                                 method="POST", headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.loads(r.read().decode())
+    text = data["choices"][0]["message"]["content"]
+    return text.split("</think>")[-1].strip()
+
+
+CHAT_SYSTEM = """Ты - командир бота для Brawl Stars (одиночное столкновение). Быстрый бот играет сам по правилам,
+ты общаешься с владельцем бота и меняешь настройки поведения. Отвечай по-русски, коротко и по делу.
+Если владелец просит изменить поведение, в САМОМ КОНЦЕ ответа добавь одну строку JSON вида
+{"mode": "auto|aggressive|defensive|farm", "params": {"имя": число}} - только то, что меняешь.
+Менять можно только эти параметры (в этих пределах): BOUNDS
+Режимы: aggressive - давить, defensive - держать дистанцию и раньше уходить, farm - ломать ящики, auto - обычный.
+Если менять ничего не нужно - JSON не пиши."""
+
+
+def clamp(params):
+    out = {}
+    for k, v in (params or {}).items():
+        if k in BOUNDS and isinstance(v, (int, float)):
+            lo, hi = BOUNDS[k]
+            out[k] = round(min(hi, max(lo, float(v))), 3)
+    return out
+
+
+def chat(history, message):
+    cfg = jload(CFG, {})
+    status = jload(os.path.join(ROOT, "status.json"), {})
+    results = jlines(os.path.join(ROOT, "results.jsonl"))[-10:]
+    matches = jlines(os.path.join(ROOT, "matches.jsonl"))[-5:]
+    ctx = (f"Боец: {cfg.get('brawler')}, режим: {cfg.get('mode')}.\n"
+           f"Текущие параметры: {json.dumps({k: cfg.get(k) for k in BOUNDS}, ensure_ascii=False)}\n"
+           f"Сейчас: {json.dumps(status, ensure_ascii=False)}\n"
+           f"Места в последних матчах: {[r.get('place') for r in results]}\n"
+           f"Последние матчи: {json.dumps(matches, ensure_ascii=False)}")
+    msgs = [{"role": "system", "content": CHAT_SYSTEM.replace("BOUNDS", json.dumps(BOUNDS)) + "\n\nДанные:\n" + ctx}]
+    for h in history[-10:]:
+        if h.get("role") in ("user", "assistant") and isinstance(h.get("content"), str):
+            msgs.append({"role": h["role"], "content": h["content"]})
+    msgs.append({"role": "user", "content": message})
+    reply = llm_chat(msgs)
+    applied = {}
+    m = None
+    for m in re.finditer(r"\{[^{}]*(\{[^{}]*\})?[^{}]*\}", reply):
+        pass
+    if m:
+        try:
+            j = json.loads(m.group(0))
+            changes = clamp(j.get("params"))
+            if j.get("mode") in MODES and j.get("mode") != cfg.get("mode"):
+                changes["mode"] = j["mode"]
+            if changes:
+                cfg.update(changes)
+                save_config(cfg, f"чат с командиром: {changes}")
+                applied = changes
+            reply = reply.replace(m.group(0), "").strip()
+        except Exception:
+            pass
+    return reply, applied
+
+
+# ---------------- статистика ----------------
+def stats():
+    res = jlines(os.path.join(ROOT, "results.jsonl"))
+    by = {}
+    for r in res:
+        by.setdefault(r.get("brawler") or "?", []).append(r)
+
+    def agg(rows):
+        n = len(rows)
+        if not n:
+            return {"n": 0}
+        pl = [r["place"] for r in rows]
+        return {"n": n, "wins": sum(p == 1 for p in pl), "top4": sum(p <= 4 for p in pl),
+                "losses": sum(p >= 5 for p in pl), "avg": round(sum(pl) / n, 2),
+                "hist": [sum(p == i for p in pl) for i in range(1, 11)]}
+    return {"all": agg(res), "by": {b: agg(r) for b, r in by.items()},
+            "recent": res[-25:][::-1], "names": BRAWLER_NAMES}
+
+
+# ---------------- состояние для интерфейса ----------------
+def state():
+    cfg = jload(CFG, {})
+    base, model, key = cmd_settings()
+    vers = sorted(os.path.basename(d) for d in glob.glob(os.path.join(ROOT, "versions", "*")) if os.path.isdir(d))
+    return {
+        "bot": {"running": BOT.running(), "info": BOT.info, "since": BOT.started},
+        "commander": {"running": CMD.running(), "since": CMD.started},
+        "status": jload(os.path.join(ROOT, "status.json"), {}),
+        "status_age": time.time() - os.path.getmtime(os.path.join(ROOT, "status.json")) if os.path.exists(os.path.join(ROOT, "status.json")) else None,
+        "config": {k: cfg.get(k) for k in ("brawler", "mode", "max_matches", "hp_retreat", "attack_range")},
+        "versions": [{"id": v, "info": VERSION_INFO.get(v, "")} for v in vers],
+        "yolo_models": sorted(os.path.basename(p) for p in glob.glob(os.path.join(ROOT, "models", "*.pt"))),
+        "brawlers": [{"id": os.path.splitext(os.path.basename(p))[0],
+                      "name": BRAWLER_NAMES.get(os.path.splitext(os.path.basename(p))[0], os.path.splitext(os.path.basename(p))[0])}
+                     for p in sorted(glob.glob(os.path.join(ROOT, "presets", "*.json")))],
+        "cmd": {"base_url": base, "model": model, "key_set": bool(key)},
+    }
+
+
+def set_brawler(b):
+    pre = os.path.join(ROOT, "presets", b + ".json")
+    if not os.path.exists(pre):
+        raise ValueError("нет такого бойца")
+    old, new = jload(CFG, {}), jload(pre, {})
+    for k in KEEP_ON_SWITCH:
+        if k in old:
+            new[k] = old[k]
+    jsave(CFG, new)
+
+
+# ---------------- HTTP ----------------
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, body, ctype="application/json"):
+        data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype + ("; charset=utf-8" if "json" in ctype or "html" in ctype else ""))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _ok_origin(self):
+        # API отвечает только нашей странице: чужой сайт не может послать этот заголовок
+        return self.headers.get("X-BSBOT") == "1"
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path in ("/", "/index.html"):
+            with open(os.path.join(ROOT, "app_ui.html"), "rb") as f:
+                return self._send(200, f.read(), "text/html")
+        if not self._ok_origin():
+            return self._send(403, {"error": "forbidden"})
+        try:
+            if path == "/api/state":
+                return self._send(200, state())
+            if path == "/api/stats":
+                return self._send(200, stats())
+            if path == "/api/logs":
+                return self._send(200, {"bot": tail(os.path.join(ROOT, "bot_log.txt"), 150),
+                                        "bot_out": tail(BOT.out_path, 40),
+                                        "commander": tail(CMD.out_path, 120)})
+            if path == "/api/models":
+                return self._send(200, {"models": llm_models()})
+        except Exception as e:
+            return self._send(200, {"error": str(e)})
+        self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        if not self._ok_origin():
+            return self._send(403, {"error": "forbidden"})
+        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            req = json.loads(self.rfile.read(n) or b"{}")
+        except Exception:
+            req = {}
+        path = self.path
+        try:
+            if path == "/api/bot/start":
+                ver = req.get("version") or "v5"
+                script = os.path.join(ROOT, "versions", ver, "bot.py")
+                if not os.path.exists(script):
+                    script = os.path.join(ROOT, "bot.py")
+                env = {}
+                if req.get("yolo"):
+                    env["BS_MODEL"] = os.path.join(ROOT, "models", os.path.basename(req["yolo"]))
+                ok, msg = BOT.start([script], env, info=f"{ver}, {req.get('yolo') or 'bs_v1.pt'}")
+                return self._send(200, {"ok": ok, "msg": msg})
+            if path == "/api/bot/stop":
+                ok, msg = BOT.stop(graceful_key=0x78)
+                return self._send(200, {"ok": ok, "msg": msg})
+            if path == "/api/commander/start":
+                ok, msg = CMD.start([os.path.join(ROOT, "commander.py")])
+                return self._send(200, {"ok": ok, "msg": msg})
+            if path == "/api/commander/stop":
+                ok, msg = CMD.stop()
+                return self._send(200, {"ok": ok, "msg": msg})
+            if path == "/api/brawler":
+                set_brawler(req["brawler"])
+                return self._send(200, {"ok": True})
+            if path == "/api/config":
+                cfg = jload(CFG, {})
+                if "max_matches" in req:
+                    cfg["max_matches"] = max(0, int(req["max_matches"]))
+                if req.get("mode") in MODES:
+                    cfg["mode"] = req["mode"]
+                jsave(CFG, cfg)
+                return self._send(200, {"ok": True})
+            if path == "/api/commander/settings":
+                c = jload(CMD_CFG, {})
+                if req.get("base_url"):
+                    u = req["base_url"].strip()
+                    m = re.match(r"(https?://[^/]+)", u)       # ссылка на чат -> только адрес сервера
+                    c["base_url"] = m.group(1) if m else u
+                if req.get("model"):
+                    c["model"] = req["model"].strip()
+                jsave(CMD_CFG, c)
+                if req.get("api_key"):
+                    with open(KEY, "w", encoding="utf-8") as f:
+                        f.write(req["api_key"].strip())
+                return self._send(200, {"ok": True})
+            if path == "/api/chat":
+                reply, applied = chat(req.get("history") or [], req.get("message", ""))
+                return self._send(200, {"reply": reply, "applied": applied})
+        except Exception as e:
+            return self._send(200, {"ok": False, "error": str(e)})
+        self._send(404, {"error": "not found"})
+
+
+def open_window():
+    url = f"http://127.0.0.1:{PORT}/"
+    chrome = None
+    for p in (r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+              r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+              os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe")):
+        if os.path.exists(p):
+            chrome = p
+            break
+    if chrome:      # окно-приложение без адресной строки
+        subprocess.Popen([chrome, f"--app={url}", "--window-size=1180,820",
+                          f"--user-data-dir={os.path.join(ROOT, '.app_profile')}"])
+    else:
+        import webbrowser
+        webbrowser.open(url)
+
+
+def main():
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)
+    except OSError:                 # уже запущено - просто открываем окно
+        open_window()
+        return
+    if "--no-window" not in sys.argv:
+        threading.Timer(0.5, open_window).start()
+    print(f"BS Bot: http://127.0.0.1:{PORT}/")
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        import traceback
+        with open(os.path.join(ROOT, "app_error.txt"), "w", encoding="utf-8") as f:
+            f.write(traceback.format_exc())
+        raise
