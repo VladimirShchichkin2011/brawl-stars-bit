@@ -32,5 +32,7 @@
   "hp_burst_window": 2.0,
   "retreat_min_time": 2.5,
   "confirm_dist": 0.05,
-  "attack_conf": 0.45
+  "attack_conf": 0.45,
+  "auto_menus": true,
+  "max_matches": 0
 }

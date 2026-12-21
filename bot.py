@@ -1,4 +1,4 @@
-"""Brawl Stars bot v3.3 (Эль Примо / Шелли, правила + настройки из config.json).
+"""Brawl Stars bot v4 (Эль Примо / Шелли, правила + настройки из config.json).
 
 Видит игру через YOLO (models/bs_v1.pt) + цветовую маску ядовитого газа.
 Жмёт клавиши BlueStacks: WASD, Space - атака, E - супер, F - гаджет, Q - гиперзаряд.
@@ -10,6 +10,7 @@
   * все числа - в config.json, файл перечитывается на лету (его будет править LLM-тактик);
   * status.json (раз в секунду) и matches.jsonl (итог каждого матча) - данные для тактика.
 
+v4: играет по кругу сам - в лобби жмёт ИГРАТЬ, после матча ИГРАТЬ СНОВА (menus.py, через ADB).
 v3.3: стартует сам (окно BlueStacks выводится на передний план автоматически);
 упреждение убрано; отступление только при здоровье <= 40%; к газу можно подходить ближе.
 v3: читает свою полоску здоровья; при низком здоровье или резком уроне - не атакует
@@ -32,6 +33,7 @@ import numpy as np
 from ultralytics import YOLO
 
 from live_view import find_bluestacks, client_rect
+from menus import MenuNavigator
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 MODEL = os.path.join(ROOT, "models", "bs_v1.pt")
@@ -71,6 +73,8 @@ DEFAULT_CFG = {
     "retreat_min_time": 2.5,
     "confirm_dist": 0.05,        # цель подтверждена, если и в прошлом кадре рядом была такая же
     "attack_conf": 0.45,
+    "auto_menus": True,          # сам жмёт ИГРАТЬ / ИГРАТЬ СНОВА между матчами
+    "max_matches": 0,            # остановиться после стольких матчей (0 - без ограничения)
     "stuck_window": 1.0,
     "stuck_min_move": 0.012,
     "self_enemy_dist": 0.035,
@@ -168,16 +172,31 @@ class Keys:
         self.set_move(set())
 
 
-def focus_window(hwnd):
+def focus_window(hwnd, rect=None):
     """Выводим BlueStacks на передний план, чтобы не надо было кликать по нему руками."""
     try:
         if user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, 9)                 # SW_RESTORE, если свёрнуто
-        user32.keybd_event(0x12, 0, 0, 0)               # Alt вниз/вверх - иначе Windows не даёт сменить фокус
+        kernel32 = ctypes.windll.kernel32
+        fg = user32.GetForegroundWindow()
+        fg_tid = user32.GetWindowThreadProcessId(fg, None)
+        my_tid = kernel32.GetCurrentThreadId()
+        user32.AttachThreadInput(fg_tid, my_tid, True)  # «прицепляемся» к активному окну - так Windows разрешает смену фокуса
+        user32.keybd_event(0x12, 0, 0, 0)
         user32.keybd_event(0x12, 0, 2, 0)
+        user32.BringWindowToTop(hwnd)
         user32.SetForegroundWindow(hwnd)
+        user32.AttachThreadInput(fg_tid, my_tid, False)
+        if user32.GetForegroundWindow() != hwnd and rect:
+            # запасной вариант: клик по пустой верхней полосе BlueStacks (там нет игровых кнопок)
+            user32.SetCursorPos(int(rect["left"] + rect["width"] * 0.5), int(rect["top"] + 8))
+            for flag in (0x0002, 0x0004):
+                inp = INPUT(type=0, u=_U(mi=MOUSEINPUT(0, 0, 0, flag, 0, None)))
+                user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+                time.sleep(0.03)
     except Exception:
         pass
+    time.sleep(0.1)
     return user32.GetForegroundWindow() == hwnd
 
 
@@ -334,9 +353,12 @@ def main():
     cv2.imshow("bot", np.zeros((90, 640, 3), np.uint8))
     cv2.waitKey(1)
     time.sleep(0.3)
-    log("BlueStacks на переднем плане" if focus_window(hwnd) else
+    log("BlueStacks на переднем плане" if focus_window(hwnd, client_rect(hwnd)) else
         "Не удалось вывести BlueStacks вперёд - кликни по нему один раз")
     focus_tries = 0
+    nav = MenuNavigator(log) if cfg["auto_menus"] else None
+    last_any_det = time.time()
+    matches_done = 0
 
     paused = False
     last = {"fire": 0, "super": 0, "gadget": 0, "hyper": 0, "status": 0, "wander": 0, "cfg": 0}
@@ -472,7 +494,27 @@ def main():
                 focus_tries += 1
                 focus_window(hwnd)
 
+        if dets:
+            last_any_det = now
         in_battle = not (no_me_since and now - no_me_since > 3 and not enemies)
+
+        # --- меню: вне боя раз в 1.5 с смотрим экран через ADB и жмём ИГРАТЬ / ИГРАТЬ СНОВА ---
+        if (nav and cfg["auto_menus"] and not in_battle and not paused and no_me_since
+                and now - no_me_since > 4 and now - last.get("menu", 0) > 1.5):
+            last["menu"] = now
+            if cfg["max_matches"] and matches_done >= cfg["max_matches"]:
+                if not last.get("limit_logged"):
+                    log(f"Сыграно {matches_done} матчей - лимит max_matches, в новые не захожу")
+                    last["limit_logged"] = 1
+            else:
+                # «Назад» на незнакомом экране разрешаем, только если 12 с вообще ничего не видели
+                nav.allow_back = now - last_any_det > 12
+                scr = nav.step()
+                # бой вот-вот начнётся - клавиатуре нужен фокус на BlueStacks
+                if (scr in ("matchmaking", "lobby", "play_again") and user32.GetForegroundWindow() != hwnd
+                        and now - last.get("focus", 0) > 5):
+                    last["focus"] = now
+                    focus_window(hwnd, rect)
         active = user32.GetForegroundWindow() == hwnd and not paused and in_battle
 
         # --- учёт матча ---
@@ -490,6 +532,7 @@ def main():
             with open(MATCHES_PATH, "a", encoding="utf-8") as f:
                 f.write(json.dumps(res, ensure_ascii=False) + "\n")
             log(f"--- матч закончился: {res}")
+            matches_done += 1
             match = None
 
         # точки на карте сдвигаются вместе с картой
