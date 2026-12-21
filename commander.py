@@ -27,6 +27,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 CFG_PATH = os.path.join(ROOT, "config.json")
 STATUS_PATH = os.path.join(ROOT, "status.json")
 MATCHES_PATH = os.path.join(ROOT, "matches.jsonl")
+RESULTS_PATH = os.path.join(ROOT, "results.jsonl")       # место в каждом матче (бот читает с экрана итогов)
 HIST_DIR = os.path.join(ROOT, "config_history")
 CMD_CFG_PATH = os.path.join(ROOT, "commander.json")
 KEY_PATH = os.path.join(ROOT, "api_key.txt")
@@ -48,7 +49,6 @@ BOUNDS = {
     "chase_factor": (0.4, 1.2),
     "retreat_factor": (0.0, 0.8),
     "fire_every": (0.2, 1.0),
-    "super_range_factor": (0.3, 1.0),
     "gas_radius": (0.12, 0.40),
     "gas_danger": (0.06, 0.20),
     "wander_change": (1.0, 6.0),
@@ -144,6 +144,22 @@ def read_matches():
         return [json.loads(l) for l in f if l.strip()]
 
 
+def read_results():
+    if not os.path.exists(RESULTS_PATH):
+        return []
+    with open(RESULTS_PATH, encoding="utf-8") as f:
+        return [json.loads(l) for l in f if l.strip()]
+
+
+def score_of(places, durations):
+    """Чем меньше, тем лучше: среднее место (если есть), иначе минус среднее время жизни."""
+    if places:
+        return sum(places) / len(places), "среднее место"
+    if durations:
+        return -sum(durations) / len(durations), "время жизни"
+    return None, ""
+
+
 def main():
     if not os.path.exists(CMD_CFG_PATH):
         with open(CMD_CFG_PATH, "w", encoding="utf-8") as f:
@@ -157,10 +173,22 @@ def main():
         print("Создай файл api_key.txt и вставь туда API-ключ из OpenWebUI (Settings -> Account -> API keys).")
         return
 
+    with open(KEY_PATH, encoding="utf-8") as f:
+        key0 = f.read().strip()
+    try:
+        t0 = time.time()
+        ans = ask_llm(cmd, key0, 'Connection test. Reply exactly: {"ok": true}')
+        print(f"Связь с моделью есть ({time.time() - t0:.1f} с): {ans}")
+    except Exception as e:
+        print(f"Нет связи с моделью: {e}")
+        print("Проверь base_url и model в commander.json и ключ в api_key.txt.")
+        return
+
     hwnd, _ = find_bluestacks()
     sct = mss.MSS() if hasattr(mss, "MSS") else mss.mss()
     n_matches = len(read_matches())
     pending = None     # {"before": avg_duration, "prev_cfg": cfg, "start_idx": n}
+    rejected = []      # изменения, которые уже откатили - не повторять
     last_battle = 0
     print("Тактик запущен. Ctrl+C - выход.")
 
@@ -199,32 +227,47 @@ def main():
         matches = read_matches()
         if len(matches) > n_matches:
             n_matches = len(matches)
+            results = read_results()
             if pending and n_matches - pending["start_idx"] >= cmd["auto_rollback_matches"]:
-                after = [m["duration"] for m in matches[pending["start_idx"]:]]
-                avg_after = sum(after) / len(after)
-                if pending["before"] and avg_after < pending["before"] * (1 - cmd["auto_rollback_drop"]):
-                    save_config(pending["prev_cfg"],
-                                f"AUTO-ROLLBACK: avg survival {avg_after:.0f}s < before {pending['before']:.0f}s")
+                after_pl = [r["place"] for r in results[pending["res_idx"]:]]
+                after_du = [m["duration"] for m in matches[pending["start_idx"]:]]
+                after, what = score_of(after_pl if pending["by_place"] else [], after_du)
+                before = pending["before"]
+                worse = (after - before > 1.0) if pending["by_place"] else (after > before * (1 - cmd["auto_rollback_drop"]))
+                if before is not None and after is not None and worse:
+                    save_config(pending["prev_cfg"], f"AUTO-ROLLBACK: {what} стало хуже ({before:.1f} -> {after:.1f})")
+                    rejected.append(pending["changes"])
                 else:
-                    log({"event": "change_kept", "avg_before": pending["before"], "avg_after": avg_after})
+                    log({"event": "change_kept", "metric": what, "before": before, "after": after})
                 pending = None
             if pending is None:
                 recent = matches[-8:]
-                q = ("Results of the last matches (duration = survival time in seconds, more is better; "
-                     "time_in_gas_danger should be ~0; stuck_events should be low):\n" +
+                places = [r["place"] for r in results[-8:]]
+                q = (f"Brawler: {cfg.get('brawler')}. Solo Showdown, 10 players: place 1 = win, 1-4 = gain trophies.\n"
+                     f"Places in the last matches (lower is better): {places}\n"
+                     "Per-match stats (duration = survival time in seconds, more is better; "
+                     "time_in_gas_danger should be ~0; stuck_events should be low; retreats/hp_min show fleeing):\n" +
                      "\n".join(json.dumps(m) for m in recent) +
                      "\nCurrent parameters:\n" + json.dumps({k: cfg.get(k) for k in BOUNDS}) +
                      "\nAllowed ranges:\n" + json.dumps(BOUNDS) +
+                     ("\nThese changes were tried and made things worse, do NOT repeat them: " + json.dumps(rejected[-5:])
+                      if rejected else "") +
                      "\nSuggest small changes (at most 3 parameters) to survive longer and win more fights.\n"
                      'Reply: {"params": {"name": value, ...}, "reason": "<short>"}')
                 try:
                     ans = ask_llm(cmd, key, q)
                     changes = clamp_params(ans.get("params"))
                     log({"event": "tuning", "answer": ans, "applied": changes})
+                    if changes and changes in rejected:
+                        log({"event": "tuning_skipped", "why": "это изменение уже откатывали", "changes": changes})
+                        changes = {}
                     if changes:
-                        durations = [m["duration"] for m in recent[-cmd["auto_rollback_matches"]:]]
-                        pending = {"before": sum(durations) / len(durations) if durations else None,
-                                   "prev_cfg": dict(cfg), "start_idx": n_matches}
+                        k = cmd["auto_rollback_matches"]
+                        pl = [r["place"] for r in results[-k:]]
+                        du = [m["duration"] for m in recent[-k:]]
+                        before, _ = score_of(pl, du)
+                        pending = {"before": before, "by_place": bool(pl), "prev_cfg": dict(cfg), "changes": changes,
+                                   "start_idx": n_matches, "res_idx": len(results)}
                         cfg.update(changes)
                         save_config(cfg, f"tuning {changes}: {ans.get('reason', '')}")
                 except Exception as e:
