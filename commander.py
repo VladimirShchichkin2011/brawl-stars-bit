@@ -128,6 +128,27 @@ def ask_llm(cmd, key, user_text, image_bgr=None):
     return json.loads(text[s:e + 1])
 
 
+def resolve_model(cmd, key):
+    """В OpenWebUI имя в интерфейсе (например «bonsai-27b · PQ2_0») может отличаться от ID.
+    Берём список моделей с сервера и находим подходящую."""
+    url = cmd["base_url"].rstrip("/") + "/api/models"
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
+    with urllib.request.urlopen(req, timeout=cmd["timeout_s"]) as r:
+        data = json.loads(r.read().decode())
+    models = data.get("data", data) if isinstance(data, dict) else data
+    ids = [(m.get("id"), m.get("name") or m.get("id")) for m in models if isinstance(m, dict) and m.get("id")]
+    want = cmd["model"].lower()
+    for mid, name in ids:
+        if want in (mid.lower(), str(name).lower()):
+            return mid, ids
+    words = [w for w in want.replace("·", " ").replace(":", " ").split() if w]
+    for mid, name in ids:
+        hay = (mid + " " + str(name)).lower()
+        if all(w in hay for w in words):
+            return mid, ids
+    return None, ids
+
+
 def clamp_params(params):
     out = {}
     for k, v in (params or {}).items():
@@ -175,6 +196,16 @@ def main():
 
     with open(KEY_PATH, encoding="utf-8") as f:
         key0 = f.read().strip()
+    try:
+        mid, ids = resolve_model(cmd, key0)
+        if mid is None:
+            print(f"Модель '{cmd['model']}' не найдена. Есть: " + ", ".join(f"{i} ({n})" for i, n in ids))
+            return
+        if mid != cmd["model"]:
+            print(f"Модель: '{cmd['model']}' -> ID '{mid}'")
+            cmd["model"] = mid
+    except Exception as e:
+        print(f"Не смог получить список моделей ({e}) - пробую с ID как есть")
     try:
         t0 = time.time()
         ans = ask_llm(cmd, key0, 'Connection test. Reply exactly: {"ok": true}')
