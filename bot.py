@@ -1,4 +1,4 @@
-"""Brawl Stars bot v3 (Эль Примо / Шелли, правила + настройки из config.json).
+"""Brawl Stars bot v3.2 (Эль Примо / Шелли, правила + настройки из config.json).
 
 Видит игру через YOLO (models/bs_v1.pt) + цветовую маску ядовитого газа.
 Жмёт клавиши BlueStacks: WASD, Space - атака, E - супер, F - гаджет, Q - гиперзаряд.
@@ -10,6 +10,9 @@
   * все числа - в config.json, файл перечитывается на лету (его будет править LLM-тактик);
   * status.json (раз в секунду) и matches.jsonl (итог каждого матча) - данные для тактика.
 
+v3.2: упреждение - если враг идёт по прямой, бот бьёт туда, где он будет (атака мышью
+в точку упреждения, супер тоже с упреждением); отступление только при здоровье <= 40%;
+к газу можно подходить ближе.
 v3: читает свою полоску здоровья; при низком здоровье или резком уроне - не атакует
 и уходит от врагов, пока не восстановится. Атакует только подтверждённые цели
 (видны 2 кадра подряд), чтобы не бить воздух.
@@ -55,20 +58,25 @@ DEFAULT_CFG = {
     "gadget_every": 3.0,
     "hyper_every": 3.0,
     "wander_change": 2.5,
-    "gas_radius": 0.22,          # газ ближе этого - учитываем при движении
-    "gas_danger": 0.11,          # газ ближе этого - бросаем всё и убегаем
+    "gas_radius": 0.15,          # газ ближе этого - учитываем при движении
+    "gas_danger": 0.07,          # газ ближе этого - бросаем всё и убегаем
     "gas_target_block": 0.04,    # цель, у которой газ ближе этого, игнорируем
     "gas_self_excl": 0.06,       # вокруг себя газ не ищем (кольцо под бойцом зелёное)
     "gas_min_blob": 120,         # минимальный размер облака газа (пикс. на картинке 320 px)
     "pickup_time": 2.0,          # сколько секунд идём за кубком после сломанного ящика
     "hp_bar_full": 0.054,        # длина полной полоски здоровья (доли ширины), уточняется в матче
-    "hp_retreat": 0.35,          # здоровья меньше - отступаем и не атакуем
+    "hp_retreat": 0.40,          # здоровья меньше - отступаем и не атакуем
     "hp_resume": 0.70,           # отступаем, пока не восстановится до этого
-    "hp_burst_drop": 0.30,       # потеряли столько за hp_burst_window секунд - тоже отступаем
+    "hp_burst_drop": 1.01,       # потеряли столько за hp_burst_window секунд - тоже отступаем
     "hp_burst_window": 2.0,
     "retreat_min_time": 2.5,
     "confirm_dist": 0.05,        # цель подтверждена, если и в прошлом кадре рядом была такая же
     "attack_conf": 0.45,
+    "aimed_attack": True,        # True - атака мышью в точку упреждения, False - пробел (автоприцел игры)
+    "attack_lead": 0.30,         # на сколько секунд вперёд целимся обычной атакой
+    "super_lead": 0.60,          # ... и супером (прыжок летит дольше)
+    "lead_min_speed": 0.03,      # враг медленнее (доли ширины в секунду) - считаем, что стоит
+    "lead_straightness": 0.85,   # насколько ровно он должен идти (1.0 - идеально прямо)
     "stuck_window": 1.0,
     "stuck_min_move": 0.012,
     "self_enemy_dist": 0.035,
@@ -142,6 +150,14 @@ def _send(scan, up):
     flags = 0x0008 | (0x0002 if up else 0)
     inp = INPUT(type=1, u=_U(ki=KEYBDINPUT(0, scan, flags, 0, None)))
     user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+
+
+def mouse_click():
+    """Левый клик там, где сейчас курсор (в BlueStacks - прицельная атака в сторону курсора)."""
+    for flag in (0x0002, 0x0004):          # LEFTDOWN, LEFTUP
+        inp = INPUT(type=0, u=_U(mi=MOUSEINPUT(0, 0, 0, flag, 0, None)))
+        user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+        time.sleep(0.03)
 
 
 class Keys:
@@ -329,6 +345,8 @@ def main():
     hp_full = None
     retreat_until = 0
     prev_enemies, prev_boxes = [], []
+    track = None             # {"pos", "v", "dirs", "t"} - за кем следим, его скорость по карте
+    aim_pt = None
     match = None             # статистика текущего матча
     frames, t_fps, fps = 0, time.time(), 0.0
 
@@ -411,7 +429,7 @@ def main():
             # резкий урон: сравниваем медианы (было 2 с назад vs сейчас), одиночные выбросы не считаются
             old = [v for t_, v in hp_hist if cfg["hp_burst_window"] - 0.6 < now - t_ <= cfg["hp_burst_window"]]
             burst = len(old) >= 2 and float(np.median(old)) - hp >= cfg["hp_burst_drop"]
-            if hp < cfg["hp_retreat"] or burst:
+            if hp <= cfg["hp_retreat"] or burst:
                 if now > retreat_until and match:
                     match["retreats"] += 1
                 retreat_until = max(retreat_until, now + cfg["retreat_min_time"])
@@ -447,7 +465,7 @@ def main():
 
         # --- учёт матча ---
         if in_battle and match is None:
-            match = {"start": now, "gas_time": 0.0, "fight_time": 0.0, "stuck": 0, "retreats": 0, "hp_min": 1.0,
+            match = {"start": now, "gas_time": 0.0, "fight_time": 0.0, "stuck": 0, "retreats": 0, "hp_min": 1.0, "lead_shots": 0,
                      "taps0": dict(keys.taps), "mode": cfg["mode"], "max_enemies": 0}
             log("--- матч начался ---")
         if match is not None and not in_battle and no_me_since and now - no_me_since > 8:
@@ -456,7 +474,8 @@ def main():
                    "stuck_events": match["stuck"], "max_enemies_seen": match["max_enemies"], "mode": match["mode"],
                    "shots": keys.taps["space"] - match["taps0"]["space"],
                    "supers": keys.taps["e"] - match["taps0"]["e"],
-                   "retreats": match["retreats"], "hp_min": round(match["hp_min"], 2)}
+                   "retreats": match["retreats"], "hp_min": round(match["hp_min"], 2),
+                   "lead_shots": match["lead_shots"]}
             with open(MATCHES_PATH, "a", encoding="utf-8") as f:
                 f.write(json.dumps(res, ensure_ascii=False) + "\n")
             log(f"--- матч закончился: {res}")
@@ -480,6 +499,31 @@ def main():
             if enemies_ok and cfg["mode"] != "farm" or (enemies_ok and not boxes_ok):
                 tgt = min(enemies_ok, key=lambda d: math.hypot(center(d)[0] - mx, center(d)[1] - my))
                 tx, ty = center(tgt)
+                # --- скорость цели по карте (вычитаем сдвиг камеры) ---
+                if track and now - track["t"] < 0.5 and math.hypot(
+                        tx - (track["pos"][0] + cdx), ty - (track["pos"][1] + cdy)) / w < 0.08:
+                    dt_ = max(now - track["t"], 1e-3)
+                    rvx = (tx - (track["pos"][0] + cdx)) / dt_
+                    rvy = (ty - (track["pos"][1] + cdy)) / dt_
+                    track["v"] = (0.5 * track["v"][0] + 0.5 * rvx, 0.5 * track["v"][1] + 0.5 * rvy)
+                    sp = math.hypot(rvx, rvy)
+                    if sp / w > cfg["lead_min_speed"]:
+                        track["dirs"] = (track["dirs"] + [(rvx / sp, rvy / sp)])[-5:]
+                    else:
+                        track["dirs"] = []
+                    track["pos"], track["t"] = (tx, ty), now
+                else:
+                    track = {"pos": (tx, ty), "v": (0.0, 0.0), "dirs": [], "t": now}
+
+                def lead_point(lead):
+                    """Куда целиться: если идёт ровно по прямой - туда, где будет через lead секунд."""
+                    ds = track["dirs"]
+                    vx, vy = track["v"]
+                    if len(ds) >= 3 and math.hypot(vx, vy) / w > cfg["lead_min_speed"]:
+                        straight = math.hypot(sum(d[0] for d in ds), sum(d[1] for d in ds)) / len(ds)
+                        if straight >= cfg["lead_straightness"]:
+                            return (min(max(tx + vx * lead, 0), w - 1), min(max(ty + vy * lead, 0), h - 1)), True
+                    return (tx, ty), False
                 dx, dy = tx - mx, ty - my
                 tgt_dist = math.hypot(dx, dy) / w
                 target = (tx, ty)
@@ -498,10 +542,20 @@ def main():
                 tgt_ok = tgt in enemies_conf
                 if active and tgt_ok and not retreating:
                     if tgt_dist < R and now - last["fire"] > cfg["fire_every"]:
-                        keys.tap("space"); last["fire"] = now
+                        if cfg["aimed_attack"]:
+                            aim_pt, leading = lead_point(cfg["attack_lead"])
+                            aim_at(rect, *aim_pt)
+                            mouse_click()
+                            keys.taps["space"] += 1
+                            if leading and match:
+                                match["lead_shots"] += 1
+                        else:
+                            keys.tap("space")
+                        last["fire"] = now
                     # супер: у Эль Примо - прыжок, чтобы догнать врага; у Шелли - выстрел вблизи
                     if cfg["super_min"] <= tgt_dist <= cfg["super_max"] and now - last["super"] > cfg["super_every"]:
-                        aim_at(rect, tx, ty)
+                        aim_pt, _ = lead_point(cfg["super_lead"])
+                        aim_at(rect, *aim_pt)
                         keys.tap("e"); last["super"] = now
                     if tgt_dist < max(R, cfg["super_max"]) and now - last["hyper"] > cfg["hyper_every"]:
                         keys.tap("q"); last["hyper"] = now
@@ -627,6 +681,8 @@ def main():
             col = {"me": (80, 220, 80), "ally": (255, 200, 60), "enemy": (60, 60, 255), "box": (0, 200, 255)}[cls]
             cv2.rectangle(vis, P(x1, y1), P(x2, y2), col, 2)
         cv2.circle(vis, P(mx, my), int(R * w * k), (200, 200, 200), 1)
+        if aim_pt and state.startswith(("fight", "chase")):
+            cv2.circle(vis, P(*aim_pt), 6, (0, 0, 255), 2)      # куда реально бьём (с упреждением)
         if target:
             cv2.line(vis, P(mx, my), P(*target), (0, 255, 255), 2)
         if move != (0.0, 0.0):
