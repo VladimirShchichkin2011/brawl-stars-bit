@@ -35,10 +35,11 @@ VERSION_INFO = {
     "v3.3": "Стартует сам, без упреждения",
     "v4.3": "Сам жмёт ИГРАТЬ / ИГРАТЬ СНОВА / Выйти",
     "v5": "Видит стены, дуэли, читает место в матче",
-    "v5.1": "Выходит из газа, не топчется у стен, бьёт ящики, не стоит под ударом (самая новая)",
+    "v5.1": "Выходит из газа, не топчется у стен, бьёт ящики, не стоит под ударом",
+    "v5.2": "Всё из v5.1 + держится рядом с союзником в дуо/трио (самая новая)",
 }
 BRAWLER_NAMES = {"shelly": "Шелли", "edgar": "Эдгар", "el_primo": "Эль Примо"}
-KEEP_ON_SWITCH = ("mode", "auto_menus", "max_matches", "debug_shots", "preview_w")
+KEEP_ON_SWITCH = ("mode", "auto_menus", "max_matches", "debug_shots", "preview_w", "follow_ally")
 MODES = ["auto", "aggressive", "defensive", "farm"]
 BOUNDS = {
     "chase_factor": (0.4, 1.2), "retreat_factor": (0.0, 0.8), "fire_every": (0.2, 1.0),
@@ -249,7 +250,7 @@ def state():
         "commander": {"running": CMD.running(), "since": CMD.started},
         "status": jload(os.path.join(ROOT, "status.json"), {}),
         "status_age": time.time() - os.path.getmtime(os.path.join(ROOT, "status.json")) if os.path.exists(os.path.join(ROOT, "status.json")) else None,
-        "config": {k: cfg.get(k) for k in ("brawler", "mode", "max_matches", "hp_retreat", "attack_range")},
+        "config": {k: cfg.get(k) for k in ("brawler", "mode", "max_matches", "hp_retreat", "attack_range", "follow_ally")},
         "versions": [{"id": v, "info": VERSION_INFO.get(v, "")} for v in vers],
         "yolo_models": sorted(os.path.basename(p) for p in glob.glob(os.path.join(ROOT, "models", "*.pt"))),
         "brawlers": [{"id": os.path.splitext(os.path.basename(p))[0],
@@ -345,6 +346,8 @@ class H(BaseHTTPRequestHandler):
                 cfg = jload(CFG, {})
                 if "max_matches" in req:
                     cfg["max_matches"] = max(0, int(req["max_matches"]))
+                if "follow_ally" in req:
+                    cfg["follow_ally"] = bool(req["follow_ally"])
                 if req.get("mode") in MODES:
                     cfg["mode"] = req["mode"]
                 jsave(CFG, cfg)

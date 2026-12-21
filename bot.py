@@ -1,4 +1,4 @@
-"""Brawl Stars bot v5.1 (Эль Примо / Шелли, правила + настройки из config.json).
+"""Brawl Stars bot v5.2 (Эль Примо / Шелли, правила + настройки из config.json).
 
 Видит игру через YOLO (models/bs_v1.pt) + цветовую маску ядовитого газа.
 Жмёт клавиши BlueStacks: WASD, Space - атака, E - супер, F - гаджет, Q - гиперзаряд.
@@ -10,6 +10,9 @@
   * все числа - в config.json, файл перечитывается на лету (его будет править LLM-тактик);
   * status.json (раз в секунду) и matches.jsonl (итог каждого матча) - данные для тактика.
 
+v5.2: следует за союзником (дуо/трио): если врагов нет, держится рядом с ближайшим союзником
+(не дальше ally_far), по пути ломает только ящики рядом; союзника не видно - идёт туда, где видел его
+последний раз; при отступлении уходит к союзнику. Выключается в config: "follow_ally": false.
 v5.1: (1) газ: направление выхода ищется лучами по маске газа (раньше обход стен разворачивал
 бойца обратно в газ - пол в газе другого цвета и казался стеной); из газа уходим с запасом и не
 идём к целям, путь к которым идёт через газ; (2) у стен держит одну сторону обхода, а к цели,
@@ -81,7 +84,12 @@ DEFAULT_CFG = {
     "gas_danger": 0.07,          # газ ближе этого - бросаем всё и убегаем
     "gas_target_block": 0.06,    # цель, у которой газ ближе этого (или путь к ней через газ), игнорируем
     "gas_exit_margin": 0.04,     # вышли из газа - отходим ещё на столько, только потом снова к целям
-    "give_up_time": 4.0,         # к цели не удаётся подойти столько секунд - на время её бросаем
+    "give_up_time": 4.0,
+    "follow_ally": True,         # держаться рядом с союзником (в соло-режиме союзников нет - ни на что не влияет)
+    "ally_near": 0.07,           # ближе к союзнику не подходим (не толкаемся)
+    "ally_far": 0.15,            # дальше - догоняем
+    "ally_box_range": 0.22,      # ящики дальше этого не ломаем, если отходим от союзника
+    "ally_memory": 4.0,          # союзник пропал из кадра - столько секунд идём туда, где его видели         # к цели не удаётся подойти столько секунд - на время её бросаем
     "retreat_confirm": 0.4,      # здоровье должно быть низким столько секунд подряд, чтобы отступить
     "gas_self_excl": 0.06,       # вокруг себя газ не ищем (кольцо под бойцом зелёное)
     "gas_min_blob": 120,         # минимальный размер облака газа (пикс. на картинке 320 px)
@@ -549,6 +557,8 @@ def main():
     ignore = []              # [x, y, до_когда] - цели, к которым не смогли подойти
     prog = None              # [x, y, лучшее_расстояние, когда_было, [(t, x, y) где были]] - продвигаемся ли к цели
     last_enemy = None        # [x, y, t] - где последний раз видели врага
+    ally_track = None        # [x, y, t] - где последний раз видели союзника
+    prev_allies = []
     last_act = time.time()   # когда последний раз что-то делали (двигались / жали кнопки)
     prev_enemies, prev_boxes = [], []
     match = None             # статистика текущего матча
@@ -595,6 +605,7 @@ def main():
         mes = sorted([d for d in dets if d[0] == "me"], key=lambda d: -d[1])
         enemies = [d for d in dets if d[0] == "enemy"]
         boxes = [d for d in dets if d[0] == "box"]
+        allies = [d for d in dets if d[0] == "ally"]
 
         # --- кто я ---
         fallback = (w / 2, h * 0.55)        # камера держит бойца примерно тут
@@ -622,8 +633,11 @@ def main():
         # ящик не стреляет в ответ: бьём при любой уверенности модели (когда стоим на ящике, он
         # частично закрыт нами и уверенность падает - раньше из-за этого стояли рядом и ждали)
         boxes_conf = [d for d in boxes if confirmed(d, prev_boxes, cfg["conf"])]
+        allies = [d for d in allies if math.hypot(center(d)[0] - mx, center(d)[1] - my) / w > cfg["self_enemy_dist"]]
+        allies_conf = [d for d in allies if confirmed(d, prev_allies, cfg["attack_conf"])]
         prev_enemies = [center(d) for d in enemies]
         prev_boxes = [center(d) for d in boxes]
+        prev_allies = [center(d) for d in allies]
 
         # --- своё здоровье по полоске (медиана за 0.6 с - вспышки и эффекты не мешают) ---
         hp = None
@@ -744,6 +758,13 @@ def main():
             prog[0] += cdx; prog[1] += cdy
         if last_enemy:
             last_enemy[0] += cdx; last_enemy[1] += cdy
+        if ally_track:
+            ally_track[0] += cdx; ally_track[1] += cdy
+        if allies_conf:
+            na = min(allies_conf, key=lambda d: math.hypot(center(d)[0] - mx, center(d)[1] - my))
+            ally_track = [*center(na), now]
+        elif ally_track and now - ally_track[2] > cfg["ally_memory"]:
+            ally_track = None
         if enemies:
             ne = min(enemies, key=lambda d: math.hypot(center(d)[0] - mx, center(d)[1] - my))
             last_enemy = [*center(ne), now]
@@ -832,6 +853,10 @@ def main():
             if match:
                 match["max_enemies"] = max(match["max_enemies"], len(enemies))
             tgt_dist = None
+            idle_ok = False          # стоять на месте - нормально (рядом с союзником)
+            ally_goal = None
+            if cfg["follow_ally"] and ally_track and not in_gas(ally_track[0], ally_track[1]):
+                ally_goal = (ally_track[0], ally_track[1])
             if enemies_ok and cfg["mode"] != "farm" or (enemies_ok and not boxes_ok):
                 def dist_(d):
                     return math.hypot(center(d)[0] - mx, center(d)[1] - my) / w
@@ -886,7 +911,8 @@ def main():
                     if tgt_dist < cfg["gadget_range"] and now - last["gadget"] > cfg["gadget_every"]:
                         keys.tap("f"); last["gadget"] = now
                 state += f" d={tgt_dist:.2f}" + (f" ehp={ehp:.2f}" if ehp is not None else "")
-            elif boxes_ok:
+            elif boxes_ok and (ally_goal is None or min(math.hypot(center(d)[0] - mx, center(d)[1] - my)
+                                                         for d in boxes_ok) / w < cfg["ally_box_range"]):
                 tgt = min(boxes_ok, key=lambda d: math.hypot(center(d)[0] - mx, center(d)[1] - my))
                 tx, ty = center(tgt)
                 dx, dy = tx - mx, ty - my
@@ -897,6 +923,18 @@ def main():
                 box_track = [tx, ty, now]
                 if active and tgt in boxes_conf and not retreating and tgt_dist < R and now - last["fire"] > cfg["fire_every"]:
                     keys.tap("space"); last["fire"] = now
+            elif ally_goal is not None:
+                ax_, ay_ = ally_goal
+                ad = math.hypot(ax_ - mx, ay_ - my) / w
+                seen = bool(allies_conf)
+                if ad > cfg["ally_far"] or (not seen and ad > 0.03):
+                    state, move = f"follow d={ad:.2f}" + ("" if seen else " (где-был)"), (ax_ - mx, ay_ - my)
+                    target = (ax_, ay_)
+                else:
+                    state, move = f"с-союзником d={ad:.2f}", (0.0, 0.0)
+                    idle_ok = True
+                    if seen and ad < cfg["ally_near"]:   # слишком близко - чуть отходим, не толкаемся
+                        move = (mx - ax_, my - ay_)
             else:
                 if now - last["wander"] > cfg["wander_change"]:
                     # плавный поворот вместо разворота на 180 - меньше хождения туда-сюда
@@ -929,6 +967,10 @@ def main():
                     ax = sum((mx - center(d)[0]) / max(math.hypot(mx - center(d)[0], my - center(d)[1]), 1) ** 2 for d in enemies)
                     ay = sum((my - center(d)[1]) / max(math.hypot(mx - center(d)[0], my - center(d)[1]), 1) ** 2 for d in enemies)
                     move = norm((ax, ay))
+                    if ally_goal is not None:             # отступаем к союзнику, если он не за врагами
+                        to_ally = norm((ally_goal[0] - mx, ally_goal[1] - my))
+                        if to_ally[0] * move[0] + to_ally[1] * move[1] > -0.3:
+                            move = norm((move[0] + 0.7 * to_ally[0], move[1] + 0.7 * to_ally[1]))
                     # уходя, слегка петляем, чтобы в спину попадали реже
                     side = 1 if int(now * 2) % 2 == 0 else -1
                     move = (move[0] - move[1] * 0.35 * side, move[1] + move[0] * 0.35 * side)
@@ -1008,7 +1050,7 @@ def main():
             goal_d = math.hypot(target[0] - mx, target[1] - my) / w if target else None
             far_enough = goal_d is not None and goal_d > (R * 0.8 if state.startswith(("chase", "fight")) else 0.06)
             if not escaping and not retreating and far_enough and move != (0.0, 0.0) \
-                    and state.startswith(("chase", "box", "pickup", "fight-обход")):
+                    and state.startswith(("chase", "box", "pickup", "fight-обход", "follow")):
                 if prog and math.hypot(target[0] - prog[0], target[1] - prog[1]) / w < 0.08:
                     prog[0], prog[1] = target
                     prog[4].append((now, steer.pos[0], steer.pos[1]))
@@ -1064,6 +1106,8 @@ def main():
             # --- ничего не делаем дольше 2.5 с (не отступаем, не ждём восстановления) - шевелимся ---
             if active and not retreating and (move_keys(*move) or now - last["fire"] < 1.0):
                 last_act = now
+            if idle_ok:
+                last_act = now
             if active and not retreating and now - last_act > 2.5 and not move_keys(*move):
                 if box_track and now - box_track[2] < 2 and math.hypot(box_track[0] - mx, box_track[1] - my) / w < R:
                     if now - last["fire"] > cfg["fire_every"]:
@@ -1111,6 +1155,8 @@ def main():
         cv2.circle(vis, P(mx, my), int(R * w * k), (200, 200, 200), 1)
         if target:
             cv2.line(vis, P(mx, my), P(*target), (0, 255, 255), 2)
+        if ally_track and cfg["follow_ally"]:
+            cv2.circle(vis, P(ally_track[0], ally_track[1]), int(cfg["ally_far"] * w * k), (255, 200, 60), 1)
         if move != (0.0, 0.0):
             mv = norm(move)
             cv2.arrowedLine(vis, P(mx, my), P(mx + mv[0] * 150, my + mv[1] * 150), (255, 255, 0), 2)

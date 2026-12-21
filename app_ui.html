@@ -107,6 +107,9 @@
           <div class="hint">Выбери того, кем играешь в игре — от этого зависит дистанция и тактика.</div>
           <label>Остановиться после матчей (0 — играть без конца)</label>
           <input id="maxm" type="number" min="0" value="0" onchange="setMax()">
+          <label style="display:flex;align-items:center;gap:8px;margin-top:10px;cursor:pointer">
+            <input id="follow" type="checkbox" style="width:auto" onchange="setFollow()"> Следовать за союзником (дуо / трио)
+          </label>
           <div class="row" style="margin-top:14px">
             <button id="btnBot" class="green" style="flex:1" onclick="toggleBot()">▶ Запустить бота</button>
           </div>
@@ -233,6 +236,7 @@ function init() {
   document.querySelectorAll("#brawlers .chip").forEach(c => c.onclick = async () => {
     const r = await api("/api/brawler", {brawler: c.dataset.id}); toast(r.ok ? "Боец: " + c.textContent : (r.error || "ошибка")); refresh(); });
   maxm.value = S.config.max_matches || 0;
+  follow.checked = S.config.follow_ally !== false;
   baseUrl.value = S.cmd.base_url || ""; llm.innerHTML = `<option>${esc(S.cmd.model)}</option>`;
   llmHint.textContent = S.cmd.key_set ? "Ключ сохранён." : "Ключа нет — вставь API-ключ из OpenWebUI.";
   loadModels(true);
@@ -255,6 +259,7 @@ async function stopAll() {
   if (S.commander.running) await api("/api/commander/stop", {});
   toast("Всё остановлено"); setTimeout(refresh, 400);
 }
+async function setFollow() { await api("/api/config", {follow_ally: follow.checked}); toast(follow.checked ? "Следую за союзником" : "Играю сам"); }
 async function setMax() { await api("/api/config", {max_matches: +maxm.value || 0}); toast("Сохранено"); }
 async function setMode() { await api("/api/config", {mode: mode.value}); toast("Режим: " + mode.value); }
 async function loadModels(silent) {
