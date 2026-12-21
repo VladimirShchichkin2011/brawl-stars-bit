@@ -1,4 +1,4 @@
-"""Brawl Stars bot v3.2 (Эль Примо / Шелли, правила + настройки из config.json).
+"""Brawl Stars bot v3.3 (Эль Примо / Шелли, правила + настройки из config.json).
 
 Видит игру через YOLO (models/bs_v1.pt) + цветовую маску ядовитого газа.
 Жмёт клавиши BlueStacks: WASD, Space - атака, E - супер, F - гаджет, Q - гиперзаряд.
@@ -10,9 +10,8 @@
   * все числа - в config.json, файл перечитывается на лету (его будет править LLM-тактик);
   * status.json (раз в секунду) и matches.jsonl (итог каждого матча) - данные для тактика.
 
-v3.2: упреждение - если враг идёт по прямой, бот бьёт туда, где он будет (атака мышью
-в точку упреждения, супер тоже с упреждением); отступление только при здоровье <= 40%;
-к газу можно подходить ближе.
+v3.3: стартует сам (окно BlueStacks выводится на передний план автоматически);
+упреждение убрано; отступление только при здоровье <= 40%; к газу можно подходить ближе.
 v3: читает свою полоску здоровья; при низком здоровье или резком уроне - не атакует
 и уходит от врагов, пока не восстановится. Атакует только подтверждённые цели
 (видны 2 кадра подряд), чтобы не бить воздух.
@@ -72,11 +71,6 @@ DEFAULT_CFG = {
     "retreat_min_time": 2.5,
     "confirm_dist": 0.05,        # цель подтверждена, если и в прошлом кадре рядом была такая же
     "attack_conf": 0.45,
-    "aimed_attack": True,        # True - атака мышью в точку упреждения, False - пробел (автоприцел игры)
-    "attack_lead": 0.30,         # на сколько секунд вперёд целимся обычной атакой
-    "super_lead": 0.60,          # ... и супером (прыжок летит дольше)
-    "lead_min_speed": 0.03,      # враг медленнее (доли ширины в секунду) - считаем, что стоит
-    "lead_straightness": 0.85,   # насколько ровно он должен идти (1.0 - идеально прямо)
     "stuck_window": 1.0,
     "stuck_min_move": 0.012,
     "self_enemy_dist": 0.035,
@@ -152,14 +146,6 @@ def _send(scan, up):
     user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
 
 
-def mouse_click():
-    """Левый клик там, где сейчас курсор (в BlueStacks - прицельная атака в сторону курсора)."""
-    for flag in (0x0002, 0x0004):          # LEFTDOWN, LEFTUP
-        inp = INPUT(type=0, u=_U(mi=MOUSEINPUT(0, 0, 0, flag, 0, None)))
-        user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
-        time.sleep(0.03)
-
-
 class Keys:
     def __init__(self):
         self.held = set()
@@ -180,6 +166,19 @@ class Keys:
 
     def release_all(self):
         self.set_move(set())
+
+
+def focus_window(hwnd):
+    """Выводим BlueStacks на передний план, чтобы не надо было кликать по нему руками."""
+    try:
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)                 # SW_RESTORE, если свёрнуто
+        user32.keybd_event(0x12, 0, 0, 0)               # Alt вниз/вверх - иначе Windows не даёт сменить фокус
+        user32.keybd_event(0x12, 0, 2, 0)
+        user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+    return user32.GetForegroundWindow() == hwnd
 
 
 def aim_at(rect, x, y):
@@ -323,7 +322,7 @@ def main():
     if hwnd is None:
         log("Не нашёл окно BlueStacks")
         return
-    log(f"Окно: {title}. Кликни по BlueStacks, чтобы бот начал. F8 - пауза, F9 - выход. Режим: {cfg['mode']}")
+    log(f"Окно: {title}. Бот стартует сам. F8 - пауза, F9 - выход. Режим: {cfg['mode']}")
 
     model = YOLO(MODEL)
     names = model.names
@@ -332,6 +331,12 @@ def main():
     cam = CameraMotion()
     cv2.namedWindow("bot", cv2.WINDOW_NORMAL)
     cv2.moveWindow("bot", 0, 0)
+    cv2.imshow("bot", np.zeros((90, 640, 3), np.uint8))
+    cv2.waitKey(1)
+    time.sleep(0.3)
+    log("BlueStacks на переднем плане" if focus_window(hwnd) else
+        "Не удалось вывести BlueStacks вперёд - кликни по нему один раз")
+    focus_tries = 0
 
     paused = False
     last = {"fire": 0, "super": 0, "gadget": 0, "hyper": 0, "status": 0, "wander": 0, "cfg": 0}
@@ -345,8 +350,6 @@ def main():
     hp_full = None
     retreat_until = 0
     prev_enemies, prev_boxes = [], []
-    track = None             # {"pos", "v", "dirs", "t"} - за кем следим, его скорость по карте
-    aim_pt = None
     match = None             # статистика текущего матча
     frames, t_fps, fps = 0, time.time(), 0.0
 
@@ -460,12 +463,21 @@ def main():
         enemies_ok = [d for d in enemies if not in_gas(*center(d))]
         boxes_ok = [d for d in boxes if not in_gas(*center(d))]
 
+        # окно предпросмотра «bot» иногда забирает фокус себе - возвращаем его BlueStacks
+        fg = user32.GetForegroundWindow()
+        if fg != hwnd and focus_tries < 5:
+            buf = ctypes.create_unicode_buffer(64)
+            user32.GetWindowTextW(fg, buf, 64)
+            if buf.value == "bot":
+                focus_tries += 1
+                focus_window(hwnd)
+
         in_battle = not (no_me_since and now - no_me_since > 3 and not enemies)
         active = user32.GetForegroundWindow() == hwnd and not paused and in_battle
 
         # --- учёт матча ---
         if in_battle and match is None:
-            match = {"start": now, "gas_time": 0.0, "fight_time": 0.0, "stuck": 0, "retreats": 0, "hp_min": 1.0, "lead_shots": 0,
+            match = {"start": now, "gas_time": 0.0, "fight_time": 0.0, "stuck": 0, "retreats": 0, "hp_min": 1.0,
                      "taps0": dict(keys.taps), "mode": cfg["mode"], "max_enemies": 0}
             log("--- матч начался ---")
         if match is not None and not in_battle and no_me_since and now - no_me_since > 8:
@@ -474,8 +486,7 @@ def main():
                    "stuck_events": match["stuck"], "max_enemies_seen": match["max_enemies"], "mode": match["mode"],
                    "shots": keys.taps["space"] - match["taps0"]["space"],
                    "supers": keys.taps["e"] - match["taps0"]["e"],
-                   "retreats": match["retreats"], "hp_min": round(match["hp_min"], 2),
-                   "lead_shots": match["lead_shots"]}
+                   "retreats": match["retreats"], "hp_min": round(match["hp_min"], 2)}
             with open(MATCHES_PATH, "a", encoding="utf-8") as f:
                 f.write(json.dumps(res, ensure_ascii=False) + "\n")
             log(f"--- матч закончился: {res}")
@@ -499,31 +510,6 @@ def main():
             if enemies_ok and cfg["mode"] != "farm" or (enemies_ok and not boxes_ok):
                 tgt = min(enemies_ok, key=lambda d: math.hypot(center(d)[0] - mx, center(d)[1] - my))
                 tx, ty = center(tgt)
-                # --- скорость цели по карте (вычитаем сдвиг камеры) ---
-                if track and now - track["t"] < 0.5 and math.hypot(
-                        tx - (track["pos"][0] + cdx), ty - (track["pos"][1] + cdy)) / w < 0.08:
-                    dt_ = max(now - track["t"], 1e-3)
-                    rvx = (tx - (track["pos"][0] + cdx)) / dt_
-                    rvy = (ty - (track["pos"][1] + cdy)) / dt_
-                    track["v"] = (0.5 * track["v"][0] + 0.5 * rvx, 0.5 * track["v"][1] + 0.5 * rvy)
-                    sp = math.hypot(rvx, rvy)
-                    if sp / w > cfg["lead_min_speed"]:
-                        track["dirs"] = (track["dirs"] + [(rvx / sp, rvy / sp)])[-5:]
-                    else:
-                        track["dirs"] = []
-                    track["pos"], track["t"] = (tx, ty), now
-                else:
-                    track = {"pos": (tx, ty), "v": (0.0, 0.0), "dirs": [], "t": now}
-
-                def lead_point(lead):
-                    """Куда целиться: если идёт ровно по прямой - туда, где будет через lead секунд."""
-                    ds = track["dirs"]
-                    vx, vy = track["v"]
-                    if len(ds) >= 3 and math.hypot(vx, vy) / w > cfg["lead_min_speed"]:
-                        straight = math.hypot(sum(d[0] for d in ds), sum(d[1] for d in ds)) / len(ds)
-                        if straight >= cfg["lead_straightness"]:
-                            return (min(max(tx + vx * lead, 0), w - 1), min(max(ty + vy * lead, 0), h - 1)), True
-                    return (tx, ty), False
                 dx, dy = tx - mx, ty - my
                 tgt_dist = math.hypot(dx, dy) / w
                 target = (tx, ty)
@@ -542,20 +528,11 @@ def main():
                 tgt_ok = tgt in enemies_conf
                 if active and tgt_ok and not retreating:
                     if tgt_dist < R and now - last["fire"] > cfg["fire_every"]:
-                        if cfg["aimed_attack"]:
-                            aim_pt, leading = lead_point(cfg["attack_lead"])
-                            aim_at(rect, *aim_pt)
-                            mouse_click()
-                            keys.taps["space"] += 1
-                            if leading and match:
-                                match["lead_shots"] += 1
-                        else:
-                            keys.tap("space")
+                        keys.tap("space")
                         last["fire"] = now
                     # супер: у Эль Примо - прыжок, чтобы догнать врага; у Шелли - выстрел вблизи
                     if cfg["super_min"] <= tgt_dist <= cfg["super_max"] and now - last["super"] > cfg["super_every"]:
-                        aim_pt, _ = lead_point(cfg["super_lead"])
-                        aim_at(rect, *aim_pt)
+                        aim_at(rect, tx, ty)
                         keys.tap("e"); last["super"] = now
                     if tgt_dist < max(R, cfg["super_max"]) and now - last["hyper"] > cfg["hyper_every"]:
                         keys.tap("q"); last["hyper"] = now
@@ -681,8 +658,6 @@ def main():
             col = {"me": (80, 220, 80), "ally": (255, 200, 60), "enemy": (60, 60, 255), "box": (0, 200, 255)}[cls]
             cv2.rectangle(vis, P(x1, y1), P(x2, y2), col, 2)
         cv2.circle(vis, P(mx, my), int(R * w * k), (200, 200, 200), 1)
-        if aim_pt and state.startswith(("fight", "chase")):
-            cv2.circle(vis, P(*aim_pt), 6, (0, 0, 255), 2)      # куда реально бьём (с упреждением)
         if target:
             cv2.line(vis, P(mx, my), P(*target), (0, 255, 255), 2)
         if move != (0.0, 0.0):

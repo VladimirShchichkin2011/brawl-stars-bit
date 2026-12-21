@@ -32,10 +32,5 @@
   "hp_burst_window": 2.0,
   "retreat_min_time": 2.5,
   "confirm_dist": 0.05,
-  "attack_conf": 0.45,
-  "aimed_attack": true,
-  "attack_lead": 0.3,
-  "super_lead": 0.6,
-  "lead_min_speed": 0.03,
-  "lead_straightness": 0.85
+  "attack_conf": 0.45
 }
