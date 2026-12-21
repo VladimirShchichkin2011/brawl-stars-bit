@@ -1,0 +1,234 @@
+"""LLM-тактик для бота Brawl Stars.
+
+Работает рядом с bot.py (отдельное окно). Модель на DGX через OpenWebUI API:
+  * во время боя раз в N секунд: status.json + скриншот -> модель выбирает режим (mode);
+  * после каждого матча: статистика последних матчей -> модель подстраивает параметры;
+  * каждое изменение config.json сохраняется в config_history/ (откат: rollback.bat);
+  * автооткат: если после изменения параметров 3 матча подряд в среднем хуже - возврат.
+
+Настройки - commander.json (адрес, модель). API-ключ - в файле api_key.txt (одна строка).
+Ключ НЕ кладётся в config/репозиторий и не отправляется никуда, кроме твоего OpenWebUI.
+"""
+import base64
+import json
+import os
+import shutil
+import sys
+import time
+import urllib.request
+
+import cv2
+import mss
+import numpy as np
+
+from live_view import find_bluestacks, client_rect
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+CFG_PATH = os.path.join(ROOT, "config.json")
+STATUS_PATH = os.path.join(ROOT, "status.json")
+MATCHES_PATH = os.path.join(ROOT, "matches.jsonl")
+HIST_DIR = os.path.join(ROOT, "config_history")
+CMD_CFG_PATH = os.path.join(ROOT, "commander.json")
+KEY_PATH = os.path.join(ROOT, "api_key.txt")
+LOG_PATH = os.path.join(ROOT, "commander_log.jsonl")
+
+DEFAULT_CMD = {
+    "base_url": "http://ADDRESS-OF-DGX:8080",   # адрес OpenWebUI, как в браузере
+    "model": "MODEL-ID-FROM-OPENWEBUI",
+    "battle_every_s": 5,
+    "send_screenshot": True,
+    "timeout_s": 25,
+    "auto_rollback_matches": 3,
+    "auto_rollback_drop": 0.15,               # хуже на 15% по времени жизни -> откат
+}
+
+MODES = ["auto", "aggressive", "defensive", "farm"]
+# что тактику разрешено менять, и в каких пределах
+BOUNDS = {
+    "attack_range": (0.18, 0.26),      # дальность Шелли почти постоянна - только калибровка
+    "chase_factor": (0.4, 1.2),
+    "retreat_factor": (0.1, 0.8),
+    "fire_every": (0.2, 1.0),
+    "super_range_factor": (0.3, 1.0),
+    "gas_radius": (0.12, 0.40),
+    "gas_danger": (0.06, 0.20),
+    "wander_change": (1.0, 6.0),
+}
+
+SYSTEM = """You are the tactical commander of a Brawl Stars bot (mode: Showdown and others, brawler: Shelly,
+a short-range shotgun brawler that is strong up close and weak at long range).
+A fast rule-based controller plays in real time; you only choose its high-level behaviour.
+
+Modes:
+- "aggressive": chase enemies hard, stay close (good when enemies are few/weak, Shelly's super is useful).
+- "defensive": keep max distance, retreat early (good when outnumbered or several enemies are visible).
+- "farm": break power cube boxes, avoid fights (good early in Showdown when boxes are visible).
+- "auto": balanced default.
+Poison gas always has priority and is handled by the controller.
+
+Answer with ONE JSON object only, no other text."""
+
+
+def log(entry):
+    entry["t"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    print(json.dumps(entry, ensure_ascii=False), flush=True)
+    with open(LOG_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save_config(new_cfg, why):
+    """Пишем config.json атомарно, старую версию - в историю."""
+    os.makedirs(HIST_DIR, exist_ok=True)
+    if os.path.exists(CFG_PATH):
+        shutil.copy(CFG_PATH, os.path.join(HIST_DIR, time.strftime("%Y%m%d_%H%M%S") + ".json"))
+    tmp = CFG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(new_cfg, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, CFG_PATH)
+    log({"event": "config_changed", "why": why})
+
+
+def ask_llm(cmd, key, user_text, image_bgr=None):
+    content = [{"type": "text", "text": user_text}]
+    if image_bgr is not None:
+        small = cv2.resize(image_bgr, (960, int(image_bgr.shape[0] * 960 / image_bgr.shape[1])))
+        ok, buf = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 70])
+        b64 = base64.b64encode(buf.tobytes()).decode()
+        content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+    body = {
+        "model": cmd["model"],
+        "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": content}],
+        "temperature": 0.2,
+        "stream": False,
+    }
+    url = cmd["base_url"].rstrip("/") + "/api/chat/completions"
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
+    with urllib.request.urlopen(req, timeout=cmd["timeout_s"]) as r:
+        data = json.loads(r.read().decode())
+    text = data["choices"][0]["message"]["content"]
+    # модели любят оборачивать JSON в ```json ... ``` или думать вслух - достаём первый {...}
+    if "</think>" in text:
+        text = text.split("</think>")[-1]
+    s, e = text.find("{"), text.rfind("}")
+    if s < 0 or e < 0:
+        raise ValueError(f"no JSON in answer: {text[:200]}")
+    return json.loads(text[s:e + 1])
+
+
+def clamp_params(params):
+    out = {}
+    for k, v in (params or {}).items():
+        if k in BOUNDS and isinstance(v, (int, float)):
+            lo, hi = BOUNDS[k]
+            out[k] = round(min(hi, max(lo, float(v))), 3)
+    return out
+
+
+def read_matches():
+    if not os.path.exists(MATCHES_PATH):
+        return []
+    with open(MATCHES_PATH, encoding="utf-8") as f:
+        return [json.loads(l) for l in f if l.strip()]
+
+
+def main():
+    if not os.path.exists(CMD_CFG_PATH):
+        with open(CMD_CFG_PATH, "w", encoding="utf-8") as f:
+            json.dump(DEFAULT_CMD, f, indent=2, ensure_ascii=False)
+    cmd = dict(DEFAULT_CMD)
+    cmd.update(load_json(CMD_CFG_PATH, {}))
+    if "ADDRESS-OF-DGX" in cmd["base_url"] or "MODEL-ID" in cmd["model"]:
+        print("Заполни commander.json: base_url (адрес OpenWebUI) и model (ID модели).")
+        return
+    if not os.path.exists(KEY_PATH):
+        print("Создай файл api_key.txt и вставь туда API-ключ из OpenWebUI (Settings -> Account -> API keys).")
+        return
+
+    hwnd, _ = find_bluestacks()
+    sct = mss.MSS() if hasattr(mss, "MSS") else mss.mss()
+    n_matches = len(read_matches())
+    pending = None     # {"before": avg_duration, "prev_cfg": cfg, "start_idx": n}
+    last_battle = 0
+    print("Тактик запущен. Ctrl+C - выход.")
+
+    while True:
+        time.sleep(0.5)
+        with open(KEY_PATH, encoding="utf-8") as f:
+            key = f.read().strip()            # перечитываем: ключи часто меняются
+        status = load_json(STATUS_PATH, {})
+        cfg = load_json(CFG_PATH, {})
+        now = time.time()
+
+        # ---- 1. во время боя: выбор режима ----
+        if status.get("in_battle") and now - last_battle > cmd["battle_every_s"]:
+            last_battle = now
+            img = None
+            if cmd["send_screenshot"] and hwnd:
+                try:
+                    img = np.ascontiguousarray(np.asarray(sct.grab(client_rect(hwnd)))[:, :, :3])
+                except Exception:
+                    img = None
+            q = ("Live status from the vision system:\n" + json.dumps(status) +
+                 f"\nCurrent mode: {cfg.get('mode')}. Choose the mode for the next few seconds.\n"
+                 'Reply: {"mode": "auto|aggressive|defensive|farm", "reason": "<short>"}')
+            try:
+                t0 = time.time()
+                ans = ask_llm(cmd, key, q, img)
+                mode = ans.get("mode")
+                log({"event": "battle_decision", "answer": ans, "latency_s": round(time.time() - t0, 2)})
+                if mode in MODES and mode != cfg.get("mode"):
+                    cfg["mode"] = mode
+                    save_config(cfg, f"mode -> {mode}: {ans.get('reason', '')}")
+            except Exception as e:
+                log({"event": "llm_error", "where": "battle", "error": str(e)[:300]})
+
+        # ---- 2. после матча: настройка параметров + автооткат ----
+        matches = read_matches()
+        if len(matches) > n_matches:
+            n_matches = len(matches)
+            if pending and n_matches - pending["start_idx"] >= cmd["auto_rollback_matches"]:
+                after = [m["duration"] for m in matches[pending["start_idx"]:]]
+                avg_after = sum(after) / len(after)
+                if pending["before"] and avg_after < pending["before"] * (1 - cmd["auto_rollback_drop"]):
+                    save_config(pending["prev_cfg"],
+                                f"AUTO-ROLLBACK: avg survival {avg_after:.0f}s < before {pending['before']:.0f}s")
+                else:
+                    log({"event": "change_kept", "avg_before": pending["before"], "avg_after": avg_after})
+                pending = None
+            if pending is None:
+                recent = matches[-8:]
+                q = ("Results of the last matches (duration = survival time in seconds, more is better; "
+                     "time_in_gas_danger should be ~0; stuck_events should be low):\n" +
+                     "\n".join(json.dumps(m) for m in recent) +
+                     "\nCurrent parameters:\n" + json.dumps({k: cfg.get(k) for k in BOUNDS}) +
+                     "\nAllowed ranges:\n" + json.dumps(BOUNDS) +
+                     "\nSuggest small changes (at most 3 parameters) to survive longer and win more fights.\n"
+                     'Reply: {"params": {"name": value, ...}, "reason": "<short>"}')
+                try:
+                    ans = ask_llm(cmd, key, q)
+                    changes = clamp_params(ans.get("params"))
+                    log({"event": "tuning", "answer": ans, "applied": changes})
+                    if changes:
+                        durations = [m["duration"] for m in recent[-cmd["auto_rollback_matches"]:]]
+                        pending = {"before": sum(durations) / len(durations) if durations else None,
+                                   "prev_cfg": dict(cfg), "start_idx": n_matches}
+                        cfg.update(changes)
+                        save_config(cfg, f"tuning {changes}: {ans.get('reason', '')}")
+                except Exception as e:
+                    log({"event": "llm_error", "where": "tuning", "error": str(e)[:300]})
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

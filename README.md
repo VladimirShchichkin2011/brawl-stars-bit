@@ -24,6 +24,9 @@ Experimental bot that plays Brawl Stars in the BlueStacks emulator on Windows.
 | `bot.py` / `bot.bat` | Plays the game. F8 pauses or resumes, F9 quits. Keys are only sent while the BlueStacks window is in focus. |
 | `live_view.py` | Shows what the model sees. Sends no input. |
 | `train.py` | Trains YOLO from a Roboflow YOLOv11 zip on the GPU. |
+| `commander.py` / `commander.bat` | LLM tactician (any OpenAI-compatible model behind OpenWebUI). Chooses the mode during a match and tunes `config.json` after each match, within fixed bounds. Auto-rollback if survival time drops. |
+| `rollback.py` / `rollback.bat` | Restore the previous `config.json` from `config_history/`. |
+| `config.json` | All bot parameters plus `mode` (`auto`/`aggressive`/`defensive`/`farm`). Hot-reloaded every second. |
 | `models/bs_v1.pt` | Trained detector, v1. |
 | `tools/` | Frame capture over ADB, auto-labelling draft, setup scripts. |
 
@@ -37,8 +40,8 @@ yolo-env\Scripts\pip install -r requirements.txt
 
 ## Status
 
-v1 is a working baseline. Known issues:
-* The camera follows the player, so detecting "stuck against a wall" by the player's screen position gives false positives.
-* The detector sometimes labels the player as an enemy at very short distance.
+* v1: working baseline (tag `v1-working`).
+* v2: poison gas avoidance (HSV colour mask), stuck detection from camera motion (phase correlation), self-as-enemy filter, `config.json` hot reload, `status.json` and `matches.jsonl` for the tactician.
+* v2 tactician: `commander.py` (OpenWebUI API). Put the address and model ID in `commander.json` and the API key in `api_key.txt` (both git-ignored).
 
 Use it on your own account at your own risk: automating play is against Supercell's terms of service.
