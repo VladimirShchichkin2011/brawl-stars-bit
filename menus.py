@@ -7,6 +7,9 @@
   * подбор игроков: ничего (ждём; красную «Выйти» не трогаем)
   * незнакомый экран дольше 12 с СРАЗУ ПОСЛЕ МАТЧА: кнопка «Назад» Android (закрывает окна/итоги),
     не больше 3 раз подряд. В лобби «Назад» не жмём - в команде это может выкинуть из неё.
+  * команда с друзьями: на кнопке внизу справа «ГОТОВО» -> один раз жмём F (раскладка BlueStacks
+    нажимает эту кнопку). Надпись после нажатия меняется, поэтому «готов» не снимается повторным нажатием;
+    если через 4 с «ГОТОВО» всё ещё там (F не сработала) - нажимаем кнопку через ADB.
   * «ИГРАТЬ» в лобби - не чаще раза в 20 с: в команде лобби остаётся, пока лидер не запустит бой,
     а частые нажатия переключали «готов / не готов».
 Нажатия сохраняются в debug/menus/ (только за последний матч), незнакомые экраны - в debug/unknown/
@@ -26,6 +29,9 @@ TPL_DIR = os.path.join(ROOT, "templates")
 DBG_DIR = os.path.join(ROOT, "debug", "menus")
 UNK_DIR = os.path.join(ROOT, "debug", "unknown")      # незнакомые экраны - не удаляются после матча
 RESULT_SCREENS = ("play_again", "result_exit", "spectator_exit")
+_CYR = str.maketrans("отвбгОТВБГ", "otb6rOTB6R")
+READY_RE = re.compile(r"otob")                          # «ГОТОВО» (OCR читает как rOTOBO)
+READY_BOX = (860, 760, 1920, 1080)                      # где искать кнопку (координаты 1920x1080)
 LOBBY_RETAP = 20.0                                      # «ИГРАТЬ» в лобби - не чаще раза в столько секунд
 RESULTS = os.path.join(ROOT, "results.jsonl")
 
@@ -67,7 +73,11 @@ class MenuNavigator:
         self.ocr_failed = False
         self.same = 0
         self.prev_tapped = None
-        self.last_result_t = 0.0     # когда последний раз видели экран итогов (после него «Назад» можно)
+        self.last_result_t = 0.0
+        self.ready_fn = None         # нажать F (задаёт бот); вернёт True, если нажатие ушло в BlueStacks
+        self.last_ready_check = 0.0
+        self.ready_press_t = 0.0
+        self.ready_tries = 0     # когда последний раз видели экран итогов (после него «Назад» можно)
         os.makedirs(DBG_DIR, exist_ok=True)
 
     # ---------- ADB ----------
@@ -126,6 +136,59 @@ class MenuNavigator:
                 except OSError:
                     pass
 
+    def _ocr_engine(self):
+        if self.ocr is None and not self.ocr_failed:
+            try:
+                from rapidocr_onnxruntime import RapidOCR
+                self.ocr = RapidOCR()
+            except Exception as e:
+                self.ocr_failed = True
+                self.log(f"OCR недоступен ({e})")
+        return self.ocr
+
+    def find_ready(self, img):
+        """Кнопка «ГОТОВО» (лобби команды) -> её центр в координатах экрана устройства или None."""
+        eng = self._ocr_engine()
+        if eng is None:
+            return None
+        x1, y1, x2, y2 = READY_BOX
+        crop = img[y1:min(y2, img.shape[0]), x1:min(x2, img.shape[1])]
+        if crop.size == 0:
+            return None
+        try:
+            res, _ = eng(crop)
+        except Exception:
+            return None
+        for box, text, _ in (res or []):
+            if READY_RE.search(text.translate(_CYR).lower().replace(" ", "")):
+                xs, ys = [p[0] for p in box], [p[1] for p in box]
+                return int(x1 + sum(xs) / 4), int(y1 + sum(ys) / 4)
+        return None
+
+    def handle_ready(self, img, now):
+        """Командное лобби: «ГОТОВО» на экране -> F (один раз). True - экран обработан."""
+        if now - self.last_ready_check < 2.5:
+            return False
+        self.last_ready_check = now
+        pos = self.find_ready(img)
+        if pos is None:
+            self.ready_tries = 0
+            return False
+        if now - self.ready_press_t < 4.0:           # только что нажали - ждём, пока надпись сменится
+            return True
+        if self.ready_tries == 0 and self.ready_fn:
+            sent = self.ready_fn()
+            self.log("МЕНЮ: команда - на кнопке «ГОТОВО», нажал F" if sent else
+                     "МЕНЮ: команда - «ГОТОВО», но BlueStacks не на переднем плане, жму кнопку через ADB")
+            if not sent:
+                self.tap(pos[0], pos[1], "ready", img)
+        else:                                          # F не сработала - жмём саму кнопку
+            self.tap(pos[0], pos[1], "ready", img)
+        self.ready_tries += 1
+        self.ready_press_t = now
+        self.last_tap = now
+        return True
+
     # ---------- распознавание ----------
     def classify(self, img):
         scores = {}
@@ -152,6 +215,10 @@ class MenuNavigator:
             self.read_place(img)
         if screen in RESULT_SCREENS:
             self.last_result_t = now
+        if screen in (None, "lobby") and not self.battle_fn() and self.handle_ready(img, now):
+            if screen != self.last_screen or self.last_screen != "team_ready":
+                self.last_screen = "team_ready"
+            return "team_ready"
         if screen is None and not self.battle_fn() and now - self.last_unknown_save > 15:
             self.last_unknown_save = now          # незнакомые экраны вне боя - на проверку
             self.save(img, "unknown")
