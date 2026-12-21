@@ -1,4 +1,4 @@
-"""Brawl Stars bot v5.3 (Эль Примо / Шелли, правила + настройки из config.json).
+"""Brawl Stars bot v5.4 (Эль Примо / Шелли, правила + настройки из config.json).
 
 Видит игру через YOLO (models/bs_v1.pt) + цветовую маску ядовитого газа.
 Жмёт клавиши BlueStacks: WASD, Space - атака, E - супер, F - гаджет, Q - гиперзаряд.
@@ -10,6 +10,11 @@
   * все числа - в config.json, файл перечитывается на лету (его будет править LLM-тактик);
   * status.json (раз в секунду) и matches.jsonl (итог каждого матча) - данные для тактика.
 
+v5.4: (0) враг вплотную больше не «пропадает»: раньше всех врагов ближе 3.5% ширины к центру своего
+бойца бот считал собой и не бил - теперь собой считается только рамка, почти совпадающая с нашей;
+мало здоровья, но враг РЯДОМ (ближе fight_back_range) -> не убегаем, а деремся: бьём и прыгаем
+супером (ближнему бойцу от врага не убежать - раньше бот поворачивался спиной и погибал, не атакуя).
+Убегаем, только если враги далеко: тогда можно отойти и восстановиться. Выключается "fight_back": false.
 v5.3: (1) клавиши жмутся только в ПОДТВЕРЖДЁННОМ бою: кроме своего бойца на экране должна быть
 надпись «Осталось бойцов/команд» или таймер матча (OCR в фоне). В командном лобби бойцы тоже стоят
 на экране - раньше бот принимал лобби за бой и жал WASD, а раскладка BlueStacks тыкала кнопки меню;
@@ -95,6 +100,8 @@ DEFAULT_CFG = {
     "gas_target_block": 0.06,    # цель, у которой газ ближе этого (или путь к ней через газ), игнорируем
     "gas_exit_margin": 0.04,     # вышли из газа - отходим ещё на столько, только потом снова к целям
     "give_up_time": 4.0,
+    "fight_back": True,          # мало здоровья, но враг рядом - деремся, а не убегаем
+    "fight_back_range": 0.22,    # «рядом» = ближе этого (доли ширины; не меньше 1.2 дальности атаки)
     "hud_gate": True,            # бой = свой боец + надпись «Осталось ...»/таймер сверху (false - только по бойцу)
     "follow_ally": True,         # держаться рядом с союзником (в соло-режиме союзников нет - ни на что не влияет)
     "ally_near": 0.07,           # ближе к союзнику не подходим (не толкаемся)
@@ -551,6 +558,15 @@ def move_keys(dx, dy):
     return k
 
 
+def iou(a, b):
+    """Перекрытие двух рамок (x1, y1, x2, y2): 0 - не касаются, 1 - совпадают."""
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
 def center(d):
     return (d[2] + d[4]) / 2, (d[3] + d[5]) / 2
 
@@ -698,7 +714,13 @@ def main():
             else:
                 mx, my = fallback
                 no_me_since = no_me_since or now
-        enemies = [d for d in enemies if math.hypot(center(d)[0] - mx, center(d)[1] - my) / w > cfg["self_enemy_dist"]]
+        if mes:
+            # «враг» - это мы сами, только если его рамка почти совпадает с нашей. Раньше отбрасывали всех
+            # ближе self_enemy_dist по центру - и враг вплотную (ближний бой!) пропадал, бот его не бил
+            enemies = [d for d in enemies if iou(d[2:6], mes[0][2:6]) < 0.7
+                       and math.hypot(center(d)[0] - mx, center(d)[1] - my) / w > 0.012]
+        else:
+            enemies = [d for d in enemies if math.hypot(center(d)[0] - mx, center(d)[1] - my) / w > cfg["self_enemy_dist"]]
 
         # --- подтверждение целей: была рядом в прошлом кадре (с учётом сдвига карты) ---
         def confirmed(d, prev, min_conf):
@@ -782,10 +804,20 @@ def main():
 
         # --- дуэль: враг один и у него меньше здоровья, чем у нас -> не бежим, добиваем ---
         duel = False
+        fight_back = False
+        fb_hold = now < last.get("fight_back_until", 0)   # начали отбиваться - не бросаем драку из-за мигания врага
         if retreating and len(enemies) == 1 and hp is not None:
             e1 = enemy_hp(enemies[0])
             if e1 is not None and e1 < hp:
                 retreating, duel = False, True
+        # --- мало здоровья, но враг вплотную: убегать поздно (догонит и добьёт в спину) - деремся ---
+        if retreating and cfg["fight_back"]:
+            fb_range = max(cfg["fight_back_range"], cfg["attack_range"] * 1.2)
+            if enemies and min(math.hypot(center(d)[0] - mx, center(d)[1] - my) for d in enemies) / w < fb_range:
+                retreating, fight_back = False, True
+                last["fight_back_until"] = now + 1.5
+            elif fb_hold:
+                retreating, fight_back = False, True
 
         # --- преграды: где пол, где стены (по цвету пола вокруг ног) ---
         if mes:
@@ -997,7 +1029,7 @@ def main():
                         if ehp is None:
                             use_super = in_reach
                         else:          # прыгаем добить раненого или в драку с не слишком здоровым
-                            use_super = in_reach and (ehp <= cfg["super_finish_hp"] or
+                            use_super = in_reach and (ehp <= cfg["super_finish_hp"] or fight_back or
                                                       (ehp <= cfg["super_engage_hp"] and (hp is None or hp >= 0.5)))
                     else:              # мощный выстрел: не тратим на того, кого добьёт обычная атака
                         use_super = (tgt_dist <= cfg["super_max"] and (ehp is None or ehp >= cfg["blast_min_hp"])
@@ -1058,6 +1090,8 @@ def main():
 
             if duel:
                 state = "DUEL " + state
+            elif fight_back:
+                state = "ОТБИВАЮСЬ " + state
             # --- мало здоровья / резкий урон: не атакуем, уходим от врагов ---
             if retreating:
                 if match and hp is not None:
@@ -1227,7 +1261,7 @@ def main():
             st = {"t": time.strftime("%H:%M:%S"), "active": active, "in_battle": in_battle, "mode": cfg["mode"],
                   "state": state, "me_visible": bool(mes), "enemies": len(enemies), "enemies_reachable": len(enemies_ok),
                   "boxes": len(boxes), "hp": round(hp, 2) if hp is not None else None,
-                  "retreating": retreating, "duel": duel, "walls_known": om.walk is not None, "gas_nearest": round(gas_min, 3) if gas_min < 9 else None, "fps": round(fps, 1)}
+                  "retreating": retreating, "duel": duel, "fight_back": fight_back, "walls_known": om.walk is not None, "gas_nearest": round(gas_min, 3) if gas_min < 9 else None, "fps": round(fps, 1)}
             try:
                 with open(STATUS_PATH + ".tmp", "w", encoding="utf-8") as f:
                     json.dump(st, f, ensure_ascii=False)

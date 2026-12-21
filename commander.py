@@ -57,6 +57,7 @@ BOUNDS = {
     "super_finish_hp": (0.2, 0.6),
     "super_engage_hp": (0.4, 1.0),
     "low_hp_weight": (0.0, 2.0),
+    "fight_back_range": (0.12, 0.35),   # мало здоровья, но враг ближе этого - деремся, а не убегаем
 }
 
 SYSTEM = """You are the tactical commander of a Brawl Stars bot (mode: Showdown and others).
