@@ -12,6 +12,7 @@
 
 v6.0: бот учится. (1) Мозг (brain.py): раз в 3 с выбирает тактику по опыту своих матчей; командир - учитель;
 (2) новая тактика hide - спрятаться в кустах и переждать; (3) карта боя буквами для командира (scene.json);
+(5) снимок экрана - в отдельном потоке, бот его больше не ждёт (кадров в секунду почти вдвое больше);
 (4) незнакомые экраны: командир нажимает сам (hands.py), бот запоминает и дальше справляется без него.
 v5.6: стены. (1) Ящик бьём, а его здоровье не падает box_patience секунд - значит, бьём в стену:
 перестаём стрелять, обходим ящик и пробуем с другой стороны; 4 стороны не помогли - на 20 с бросаем;
@@ -479,11 +480,68 @@ class HudWatcher:
             time.sleep(0.3)
 
 
+class Grabber:
+    """Снимает экран в отдельном потоке. Снимок занимает ~67 мс - больше, чем всё остальное вместе; раньше бот
+    ждал его каждый кадр, теперь снимок делается, пока бот думает, и всегда готов самый свежий."""
+    def __init__(self, new_sct):
+        self.new_sct, self.rect, self.frame, self.err, self.seq, self.got = new_sct, None, None, None, 0, 0
+        self.ms = 0.0
+        self.cond = threading.Condition()
+        # CAPTUREBLT заставляет Windows ждать перерисовку рабочего стола; для окна игры он не нужен
+        for name in ("mss.windows", "mss.windows.gdi"):
+            m = sys.modules.get(name)
+            if m is not None and hasattr(m, "CAPTUREBLT"):
+                m.CAPTUREBLT = 0
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        sct = None
+        while True:
+            rect = self.rect
+            if rect is None:
+                time.sleep(0.01)
+                continue
+            t0 = time.perf_counter()
+            try:
+                if sct is None:
+                    sct = self.new_sct()
+                img = np.ascontiguousarray(np.asarray(sct.grab(rect))[:, :, :3])
+                if not img[::16, ::16].any():
+                    raise RuntimeError("экран чёрный")
+                err = None
+            except Exception as e:
+                img, err = None, e
+                try:
+                    sct.close()
+                except Exception:
+                    pass
+                sct = None
+            self.ms = 0.9 * self.ms + 0.1 * (time.perf_counter() - t0) * 1000
+            with self.cond:
+                self.frame, self.err, self.seq = img, err, self.seq + 1
+                self.cond.notify_all()
+            time.sleep(0.5 if err else max(0.002, 0.028 - (time.perf_counter() - t0)))     # не чаще ~35 раз в секунду
+
+    def get(self, rect, timeout=2.0):
+        """Самый свежий кадр, которого ещё не видели. Ошибка съёмки - исключение."""
+        if rect != self.rect:                     # окно подвинули - старый кадр не годится
+            with self.cond:
+                self.rect, self.got = dict(rect), self.seq + (1 if self.rect else 0)
+        with self.cond:
+            if not self.cond.wait_for(lambda: self.seq > self.got, timeout):
+                raise RuntimeError("снимок экрана не приходит")
+            self.got = self.seq
+            if self.err is not None:
+                raise self.err
+            return self.frame
+
+
 class Prof:
     """На что уходит время кадра. Раз в 30 с - строка в лог."""
     def __init__(self):
         self.sum, self.n, self.t, self.last_log = {}, 0, 0.0, time.time()
         self.text = ""
+        self.grab = None
 
     def start(self):
         self.t = time.perf_counter()
@@ -499,7 +557,7 @@ class Prof:
             total = sum(self.sum.values()) / self.n * 1000
             self.text = f"кадр {total:.0f} мс: " + ", ".join(
                 f"{k} {v / self.n * 1000:.0f}" for k, v in sorted(self.sum.items(), key=lambda q: -q[1]))
-            log("СКОРОСТЬ " + self.text)
+            log("СКОРОСТЬ " + self.text + (f" (снимок в фоне {self.grab():.0f})" if self.grab else ""))
             self.sum, self.n, self.last_log = {}, 0, time.time()
 
 
@@ -825,8 +883,9 @@ def main():
     model = YOLO(MODEL)
     names = model.names
     new_sct = lambda: mss.MSS() if hasattr(mss, "MSS") else mss.mss()
-    sct = new_sct()
+    eyes = Grabber(new_sct)
     prof = Prof()
+    prof.grab = lambda: eyes.ms
     last_frame_t = time.time()               # когда последний раз получили картинку экрана
     guard = BoxGuard()                       # бьём ящик или стену перед ним?
     trail = []                               # [x, y, t] - где мы недавно шли (на экране): там точно пол
@@ -933,9 +992,7 @@ def main():
             continue
         prof.lap("прочее") if prof.t else prof.start()
         try:
-            img = np.ascontiguousarray(np.asarray(sct.grab(rect))[:, :, :3])
-            if not img[::16, ::16].any():
-                raise RuntimeError("экран чёрный")
+            img = eyes.get(rect)
         except Exception as e:               # экран заблокирован, гаснет, сон - ждём, а не падаем
             keys.release_all()
             if grab_fail is None:
@@ -943,14 +1000,6 @@ def main():
                 battle_ok = False
                 log(f"Не вижу экран ({str(e)[:80]}). Жду: разблокируй компьютер, бот продолжит сам")
             time.sleep(1.0)
-            try:
-                sct.close()
-            except Exception:
-                pass
-            try:
-                sct = new_sct()
-            except Exception:
-                pass
             continue
         if grab_fail is not None:
             log(f"Экран снова видно (не было {now - grab_fail:.0f} с) - продолжаю")
@@ -958,7 +1007,7 @@ def main():
             prog, motion, cam.prev = None, [], None      # пауза - не «топтание на месте»
             focus_window(hwnd, rect)
         last_frame_t = now
-        prof.lap("захват")
+        prof.lap("ждал кадр")
         h, w = img.shape[:2]
         hud = cfg["hud_top"]
         cam_shift = cam.update(img, hud)          # сдвиг карты с прошлого кадра (или None)
