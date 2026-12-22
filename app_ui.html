@@ -50,7 +50,7 @@
   .kv div:nth-child(odd) { color: var(--muted); }
   .hpbar { height: 10px; background: #0b0e19; border-radius: 6px; overflow: hidden; border: 1px solid var(--line); }
   .hpbar i { display: block; height: 100%; background: var(--green); width: 0; transition: width .3s; }
-  .big { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; }
+  .big { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
   .big .card { text-align: center; }
   .big b { display: block; font-size: 30px; font-weight: 800; }
   .big span { color: var(--muted); font-size: 12px; }
@@ -183,6 +183,9 @@
       <div class="card"><b id="kT" style="color:var(--green)">0%</b><span>топ-4</span></div>
       <div class="card"><b id="kL" style="color:var(--red)">0</b><span>поражений (5–10)</span></div>
       <div class="card"><b id="kA">—</b><span>среднее место</span></div>
+      <div class="card"><b id="kH">—</b><span>кубков за час</span></div>
+      <div class="card"><b id="kD">—</b><span>кубков за сутки</span></div>
+      <div class="card"><b id="kC">—</b><span id="kCs">кубков всего</span></div>
     </div>
     <div class="grid" style="grid-template-columns: 1fr 1fr; margin-top:16px">
       <div class="card"><h3>Места</h3><svg id="chart" width="100%" height="260" viewBox="0 0 520 260"></svg></div>
@@ -305,6 +308,9 @@ function renderStats() {
   const a = stBr.value ? STATS.by[stBr.value] : STATS.all;
   kN.textContent = a.n || 0; kW.textContent = a.wins || 0; kL.textContent = a.losses || 0;
   kT.textContent = a.n ? Math.round(100 * a.top4 / a.n) + "%" : "0%"; kA.textContent = a.n ? a.avg : "—";
+  const sg = v => v == null ? "—" : (v > 0 ? "+" : "") + v, cc = v => v > 0 ? "var(--green)" : v < 0 ? "var(--red)" : "";
+  kH.textContent = sg(a.cups_hour); kH.style.color = cc(a.cups_hour); kD.textContent = sg(a.cups_day); kD.style.color = cc(a.cups_day);
+  kC.textContent = (stBr.value ? a.trophies : a.total) ?? "—"; kCs.textContent = stBr.value ? "кубков у бойца" : "кубков всего";
   const hist = a.hist || new Array(10).fill(0), mx = Math.max(1, ...hist);
   let svg = "";
   hist.forEach((v, i) => {
@@ -314,9 +320,9 @@ function renderStats() {
   });
   chart.innerHTML = svg + `<line x1="10" y1="220" x2="510" y2="220" stroke="#2b3157"/>`;
   const rec = STATS.recent.filter(r => !stBr.value || r.brawler === stBr.value);
-  recent.innerHTML = "<tr><th>Когда</th><th>Боец</th><th>Место</th></tr>" + rec.map(r => {
+  recent.innerHTML = "<tr><th>Когда</th><th>Боец</th><th>Место</th><th>Кубки</th></tr>" + rec.map(r => {
     const c = r.place === 1 ? "w" : r.place <= 4 ? "t" : "l";
-    return `<tr><td>${esc((r.t || "").slice(5, 16))}</td><td>${esc(STATS.names[r.brawler] || r.brawler)}</td><td><span class="place ${c}">${r.place}</span></td></tr>`;
+    return `<tr><td>${esc((r.t || "").slice(5, 16))}</td><td>${esc(STATS.names[r.brawler] || r.brawler)}</td><td><span class="place ${c}" title="${r.guess ? "место не прочиталось, но боец не погиб" : ""}">${r.place}${r.guess ? "≈" : ""}</span></td><td>${sg(r.delta)}</td></tr>`;
   }).join("") || "<tr><td>Пока нет матчей</td></tr>";
   byBr.innerHTML = "<tr><th>Боец</th><th>Матчей</th><th>Побед</th><th>Топ-4</th><th>Поражений</th><th>Ср. место</th></tr>" +
     Object.entries(STATS.by).map(([b, x]) => `<tr><td>${esc(STATS.names[b] || b)}</td><td>${x.n}</td><td>${x.wins}</td><td>${Math.round(100 * x.top4 / x.n)}%</td><td>${x.losses}</td><td>${x.avg}</td></tr>`).join("");

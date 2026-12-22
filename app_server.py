@@ -38,7 +38,8 @@ VERSION_INFO = {
     "v5.1": "Выходит из газа, не топчется у стен, бьёт ящики, не стоит под ударом",
     "v5.2": "Всё из v5.1 + держится рядом с союзником в дуо/трио",
     "v5.3": "С друзьями сам жмёт «ГОТОВО» (F), не жмёт лишнего в лобби, в бою защищает союзника",
-    "v5.4": "Враг рядом при мало здоровья - дерётся, а не бежит; видит врага вплотную (самая новая)",
+    "v5.4": "Враг рядом при мало здоровья - дерётся, а не бежит; видит врага вплотную",
+    "v5.5": "Стабильная для долгой игры: засчитывает победы и кубки, не встаёт при низком FPS (самая новая)",
 }
 BRAWLER_NAMES = {"shelly": "Шелли", "edgar": "Эдгар", "el_primo": "Эль Примо"}
 KEEP_ON_SWITCH = ("mode", "auto_menus", "max_matches", "debug_shots", "preview_w", "follow_ally")
@@ -235,7 +236,22 @@ def stats():
         if not n:
             return {"n": 0}
         pl = [r["place"] for r in rows]
-        return {"n": n, "wins": sum(p == 1 for p in pl), "top4": sum(p <= 4 for p in pl),
+        now = time.time()
+
+        def cups(sec):
+            """Сумма изменений кубков за последние sec секунд (None - ещё нет данных)."""
+            d = []
+            for r in rows:
+                try:
+                    if "delta" in r and now - time.mktime(time.strptime(r["t"], "%Y-%m-%d %H:%M:%S")) <= sec:
+                        d.append(r["delta"])
+                except (KeyError, ValueError):
+                    pass
+            return sum(d) if d else None
+        return {"cups_hour": cups(3600), "cups_day": cups(86400),
+                "trophies": next((r["trophies"] for r in reversed(rows) if "trophies" in r), None),
+                "total": next((r["total"] for r in reversed(rows) if "total" in r), None),
+                "n": n, "wins": sum(p == 1 for p in pl), "top4": sum(p <= 4 for p in pl),
                 "losses": sum(p >= 5 for p in pl), "avg": round(sum(pl) / n, 2),
                 "hist": [sum(p == i for p in pl) for i in range(1, 11)]}
     return {"all": agg(res), "by": {b: agg(r) for b, r in by.items()},

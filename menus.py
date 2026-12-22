@@ -12,6 +12,10 @@
     если через 4 с «ГОТОВО» всё ещё там (F не сработала) - нажимаем кнопку через ADB.
   * «ИГРАТЬ» в лобби - не чаще раза в 20 с: в команде лобби остаётся, пока лидер не запустит бой,
     а частые нажатия переключали «готов / не готов».
+  * окно «Отключение из-за неактивности»: жмём «ПЕРЕЗАГРУЗИТЬ». Если за полчаса выкинуло 3 раза -
+    в новые бои не заходим (значит, бот не может играть, и нечего портить бои другим и терять кубки).
+Итоги матча: место, кубки бойца и всего на аккаунте -> results.jsonl. Если боец не погиб, а место не
+прочиталось, это 1 место ("guess": true), снимок таких итогов остаётся в debug/places/.
 Нажатия сохраняются в debug/menus/ (только за последний матч), незнакомые экраны - в debug/unknown/
 (хранятся последние 40 - по ним можно добавить новые кнопки).
 """
@@ -27,6 +31,7 @@ import numpy as np
 ROOT = os.environ.get("BS_ROOT") or os.path.dirname(os.path.abspath(__file__))
 TPL_DIR = os.path.join(ROOT, "templates")
 DBG_DIR = os.path.join(ROOT, "debug", "menus")
+PLACE_DIR = os.path.join(ROOT, "debug", "places")     # итоги, где место не прочиталось
 UNK_DIR = os.path.join(ROOT, "debug", "unknown")      # незнакомые экраны - не удаляются после матча
 RESULT_SCREENS = ("play_again", "result_exit", "spectator_exit")
 _CYR = str.maketrans("отвбгОТВБГ", "otb6rOTB6R")
@@ -34,6 +39,54 @@ READY_RE = re.compile(r"otob")                          # «ГОТОВО» (OCR 
 READY_BOX = (860, 760, 1920, 1080)                      # где искать кнопку (координаты 1920x1080)
 LOBBY_RETAP = 20.0                                      # «ИГРАТЬ» в лобби - не чаще раза в столько секунд
 RESULTS = os.path.join(ROOT, "results.jsonl")
+# OCR путает кириллицу с латиницей: приводим похожие буквы к одному виду
+_LOOK = str.maketrans("оаеёрсхукмтнвпгзиОАЕЁРСХУКМТНВПГЗИбБдДчЧ", "oaeepcxykmthbnr3uoaeepcxykmthbnr3u66dd44")
+WIN_RE = re.compile(r"n[o0][6b]e")                      # «Победа», «Победитель»
+RELOAD_RE = re.compile(r"epe3a.{0,3}[pr]?y3")           # «ПЕРЕЗАГРУЗИТЬ»
+KICK_LIMIT, KICK_WINDOW = 3, 1800.0
+
+
+def look(t):
+    return t.translate(_LOOK).lower().replace(" ", "")
+
+
+def make_ocr():
+    """OCR в один поток. По умолчанию он занимает все ядра почти на секунду, и бот с эмулятором тормозят."""
+    try:
+        import onnxruntime as ort
+        if not getattr(ort, "_bs_one_thread", False):
+            base = ort.SessionOptions
+
+            def options():
+                o = base()
+                o.intra_op_num_threads = 1
+                o.inter_op_num_threads = 1
+                return o
+            ort.SessionOptions = options
+            ort._bs_one_thread = True
+    except Exception:
+        pass
+    from rapidocr_onnxruntime import RapidOCR
+    return RapidOCR()
+
+
+def parse_place(text):
+    """Место из заголовка итогов («Место: 7») или 1 для «Победа»; None - не прочиталось."""
+    t = "#".join(look(x) for x in ([text] if isinstance(text, str) else text))
+    m = re.search(r"t[o0][:;.,]?(10|[1-9])(?!\d)", t)
+    if m:
+        return int(m.group(1))
+    if re.search(r"t[o0][:;.,]?[il|!](?![a-z0-9])", t) or WIN_RE.search(t):
+        return 1
+    return None
+
+
+def parse_trophies(text):
+    """«805/1000» -> 805"""
+    m = re.search(r"(\d{1,6})\s*/\s*(\d{2,6})", text.replace("O", "0").replace("o", "0"))
+    if not m or int(m.group(1)) > int(m.group(2)):
+        return None
+    return int(m.group(1))
 
 # имя: (файл шаблона, область поиска x1,y1,x2,y2 в координатах 1920x1080, куда нажимать)
 SCREENS = {
@@ -69,6 +122,16 @@ class MenuNavigator:
         self.save_shots = True       # False - вообще не сохранять снимки на диск
         self.brawler_fn = lambda: None
         self.place_done = True       # место за этот матч уже записано (сбрасывается, когда идёт бой)
+        self.place = None            # прочитанное место, ещё не записанное (ждём экран с кубками)
+        self.place_tries = 0         # сколько раз не смогли прочитать место на экране итогов
+        self.died = False            # в этом матче видели «Выйти» после гибели -> это точно не 1 место
+        self.kind_fn = lambda: None  # что было написано в бою: "solo" | "duo" | "timer"
+        self.trophies = None         # (время, кубков на аккаунте) после прошлого матча
+        self.battle_slow_fn = lambda: False   # True - бой уверенно подтверждён, экран можно проверять реже
+        self.battle_since = None     # с какого момента идёт бой
+        self.kicks = []              # когда выкидывало за неактивность
+        self.kick_logged = False
+        self.last_reload = 0.0
         self.ocr = None
         self.ocr_failed = False
         self.same = 0
@@ -139,12 +202,55 @@ class MenuNavigator:
     def _ocr_engine(self):
         if self.ocr is None and not self.ocr_failed:
             try:
-                from rapidocr_onnxruntime import RapidOCR
-                self.ocr = RapidOCR()
+                self.ocr = make_ocr()
             except Exception as e:
                 self.ocr_failed = True
                 self.log(f"OCR недоступен ({e})")
         return self.ocr
+
+    def read(self, img, box, k):
+        """Текст в области (координаты 1920x1080) -> [(текст, x, y центра)]"""
+        eng = self._ocr_engine()
+        if eng is None:
+            return []
+        x1, y1, x2, y2 = box
+        try:
+            res, _ = eng(cv2.resize(img[y1:y2, x1:x2], None, fx=k, fy=k, interpolation=cv2.INTER_CUBIC))
+        except Exception:
+            return []
+        return [(t, x1 + sum(p[0] for p in b) / 4 / k, y1 + sum(p[1] for p in b) / 4 / k) for b, t, _ in (res or [])]
+
+    # ---------- выкинуло за неактивность ----------
+    @staticmethod
+    def dialog_open(img):
+        """Серое системное окно по центру (быстрая проверка по цвету, без OCR)."""
+        c = img[440:645:4, 570:1350:4].astype(np.int16)
+        if c.size == 0:
+            return False
+        return float(((np.abs(c - 66) < 9).all(axis=2)).mean()) > 0.6
+
+    def handle_reload(self, img, now):
+        if not self.dialog_open(img) or now - self.last_reload < 20:
+            return False
+        for t, x, y in self.read(img, (540, 410, 1390, 670), 1.0):
+            if RELOAD_RE.search(look(t)):
+                self.last_reload = now
+                self.kicks = [k for k in self.kicks if now - k < KICK_WINDOW] + [now]
+                self.log(f"МЕНЮ: выкинуло за неактивность ({len(self.kicks)}-й раз за полчаса) - перезагружаю игру")
+                self.place, self.place_done = None, True          # итогов этого матча не будет
+                self.tap(x, y, "reload", img)
+                return True
+        return False
+
+    def too_many_kicks(self, now):
+        self.kicks = [k for k in self.kicks if now - k < KICK_WINDOW]
+        if len(self.kicks) < KICK_LIMIT:
+            self.kick_logged = False
+            return False
+        if not self.kick_logged:
+            self.kick_logged = True
+            self.log(f"СТОП: за полчаса {KICK_LIMIT} раза выкинуло за неактивность. В новые бои не захожу - проверь бота")
+        return True
 
     def find_ready(self, img):
         """Кнопка «ГОТОВО» (лобби команды) -> её центр в координатах экрана устройства или None."""
@@ -211,8 +317,12 @@ class MenuNavigator:
         screen, score = self.classify(img)
         now = time.time()
         self.screen, self.screen_t = screen, now
-        if not self.place_done and screen in (None, "play_again", "result_exit"):
-            self.read_place(img)
+        if screen == "spectator_exit":
+            self.died = True
+        if screen is None and self.handle_reload(img, now):
+            return "reload"
+        if not self.place_done and not self.results_ready(img, screen):
+            return "reading"                  # место ещё не прочитали - кнопку пока не жмём (не дольше 3 попыток)
         if screen in RESULT_SCREENS:
             self.last_result_t = now
         if screen in (None, "lobby") and not self.battle_fn() and self.handle_ready(img, now):
@@ -243,43 +353,98 @@ class MenuNavigator:
         wait = 3 if self.same < 3 else 15
         if screen == "lobby" and self.prev_tapped == "lobby":
             wait = LOBBY_RETAP                 # нажали «ИГРАТЬ», а лобби осталось - ждём команду, не дёргаем
+        if screen in ("lobby", "play_again") and self.too_many_kicks(now):
+            return screen
         if pos and now - self.last_tap > wait:
             self.tap(pos[0], pos[1], screen, img)
             self.prev_tapped = screen
         return screen
 
 
-    # ---------- место в матче (OCR заголовка «Место: N» на экране итогов) ----------
-    def read_place(self, img):
-        if self.ocr is None and not self.ocr_failed:
-            try:
-                from rapidocr_onnxruntime import RapidOCR
-                self.ocr = RapidOCR()
-            except Exception as e:
-                self.ocr_failed = True
-                self.log(f"OCR недоступен ({e}) - место в матче не записывается")
-        if self.ocr is None:
-            return
-        head = cv2.resize(img[0:170, 0:760], None, fx=1.5, fy=1.5)
+    # ---------- итоги матча: место и кубки ----------
+    def results_ready(self, img, screen):
+        """Читает итоги. False - стоит подождать и прочитать ещё раз, прежде чем жать кнопку."""
+        final = screen in ("play_again", "result_exit")
+        if screen in ("lobby", "matchmaking"):            # итоги уже закрыли
+            if self.place is not None:
+                self.write_result(None)
+            self.place_done = True
+            return True
+        if screen == "spectator_exit":
+            return True
+        if self.place is None:
+            for k in (1.5, 1.0, 0.7):             # на одном масштабе OCR иногда не видит крупный заголовок
+                texts = [t for t, _, _ in self.read(img, (0, 0, 760, 170), k)]
+                text, self.place = " ".join(texts), parse_place(texts)
+                if self.place is not None or not final:
+                    break
+            if self.place is None and final:
+                self.place_tries += 1
+                if self.place_tries < 3 and self._ocr_engine() is not None:
+                    return False
+                self.save_place(img)
+                if not self.died and self.kind_fn() == "solo" and self._ocr_engine() is not None:
+                    self.place = 1                          # не погиб в одиночном столкновении -> победа
+                    self.write_result(img, guess=True)
+                else:
+                    self.log(f"МЕСТО: не прочиталось (текст: «{text[:40]}»), снимок в debug/places/")
+                self.place_done = True
+                return True
+        if self.place is not None and final:
+            self.write_result(img)
+        return True
+
+    def save_place(self, img):
         try:
-            res, _ = self.ocr(head)
-        except Exception:
-            return
-        text = " ".join(r[1] for r in (res or []))
-        mt = re.search(r"[TТ][OО0]\s*[:;.]?\s*(\d{1,2})", text)
-        if not mt:
-            return
-        place = int(mt.group(1))
-        if not 1 <= place <= 10:
-            return
-        self.place_done = True
-        rec = {"t": time.strftime("%Y-%m-%d %H:%M:%S"), "place": place, "brawler": self.brawler_fn()}
+            os.makedirs(PLACE_DIR, exist_ok=True)
+            cv2.imwrite(os.path.join(PLACE_DIR, time.strftime("%m%d_%H%M%S.jpg")), cv2.resize(img, (960, 540)))
+            files = sorted(f for f in os.listdir(PLACE_DIR) if f.endswith(".jpg"))
+            for f in files[:-20]:
+                os.remove(os.path.join(PLACE_DIR, f))
+        except OSError:
+            pass
+
+    def read_trophies(self, img):
+        """(кубки бойца, кубки на аккаунте, изменение за матч со знаком) - чего не прочитали, то None."""
+        left = [t for t, _, _ in self.read(img, (0, 160, 480, 360), 1.5)]
+        right = [t for t, _, _ in self.read(img, (1500, 430, 1790, 504), 2.0)]
+        br = next((v for v in map(parse_trophies, left) if v is not None), None)
+        total = next((v for v in map(parse_trophies, right) if v is not None), None)
+        d = None
+        for t in left:
+            m = re.search(r"([+\-–—])\s*(\d{1,2})(?!\d)", t)
+            if m and "/" not in t:
+                d = int(m.group(2)) * (1 if m.group(1) == "+" else -1)
+                break
+        return br, total, d
+
+    def write_result(self, img, guess=False):
+        rec = {"t": time.strftime("%Y-%m-%d %H:%M:%S"), "place": self.place, "brawler": self.brawler_fn()}
+        if guess:
+            rec["guess"] = True
+        br = total = delta = None
+        if img is not None:
+            br, total, delta = self.read_trophies(img)
+        now = time.time()
+        # надёжнее всего разница «всего кубков» с прошлым матчем; знак и число из «+8» - запасной вариант
+        if total is not None:
+            if self.trophies and now - self.trophies[0] < 1800 and abs(total - self.trophies[1]) <= 60:
+                delta = total - self.trophies[1]
+            self.trophies = (now, total)
+        for k, v in (("trophies", br), ("total", total), ("delta", delta)):
+            if v is not None:
+                rec[k] = v
         with open(RESULTS, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        allr = [json.loads(l) for l in open(RESULTS, encoding="utf-8") if l.strip()]
+        self.place, self.place_done = None, True
+        with open(RESULTS, encoding="utf-8") as f:
+            allr = [json.loads(l) for l in f if l.strip()]
         top4 = sum(r["place"] <= 4 for r in allr) / len(allr)
         wins = sum(r["place"] == 1 for r in allr)
-        self.log(f"МЕСТО: {place}  (всего {len(allr)} матчей: 1-х мест {wins}, топ-4 {top4:.0%})")
+        cups = "" if delta is None else f", кубки {delta:+d}"
+        cups += "" if total is None else f" (всего {total})"
+        self.log(f"МЕСТО: {rec['place']}{' (не погиб - считаю победой)' if guess else ''}{cups}"
+                 f"  | {len(allr)} матчей: 1-х мест {wins}, топ-4 {top4:.0%}")
 
     # ---------- фоновый поток: ADB медленный, бой не должен его ждать ----------
     def run_forever(self, enabled_fn):
@@ -289,11 +454,24 @@ class MenuNavigator:
                     if enabled_fn():
                         self.step()
                     else:
-                        if self.battle_fn():
+                        if not self.battle_fn():
+                            self.battle_since = None
+                        else:
+                            self.battle_since = self.battle_since or time.time()
+                        # бой идёт уже 6 с (а не мелькнул боец на экране итогов) - это новый матч
+                        if self.battle_since and time.time() - self.battle_since > 6:
+                            if self.place is not None:
+                                self.write_result(None)
                             self.place_done = False  # идёт бой - после него снова прочитаем место
+                            self.place_tries, self.died = 0, False
+                            if self.battle_slow_fn() and time.time() - self.screen_t < 5.0:
+                                time.sleep(0.5)      # снимок экрана грузит эмулятор: в бою делаем его реже
+                                continue
                         img = self.screenshot()      # всё равно следим за экраном - для блокировки клавиш
                         if img is not None:
-                            self.screen, self.screen_t = self.classify(img)[0], time.time()
+                            sc = self.classify(img)[0]
+                            self.screen = "dialog" if sc is None and self.dialog_open(img) else sc
+                            self.screen_t = time.time()
                 except Exception as e:
                     self.log(f"МЕНЮ: ошибка {e}")
                     self.dev = None
@@ -302,4 +480,4 @@ class MenuNavigator:
 
     def menu_now(self, max_age=3.0):
         """Сейчас точно меню (лобби/итоги/подбор)? Тогда никаких клавиш."""
-        return self.screen in MENU_SCREENS and time.time() - self.screen_t < max_age
+        return (self.screen in MENU_SCREENS or self.screen == "dialog") and time.time() - self.screen_t < max_age

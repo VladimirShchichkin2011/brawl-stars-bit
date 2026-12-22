@@ -1,4 +1,4 @@
-"""Brawl Stars bot v5.4 (Эль Примо / Шелли, правила + настройки из config.json).
+"""Brawl Stars bot v5.5 (Эль Примо / Шелли, правила + настройки из config.json).
 
 Видит игру через YOLO (models/bs_v1.pt) + цветовую маску ядовитого газа.
 Жмёт клавиши BlueStacks: WASD, Space - атака, E - супер, F - гаджет, Q - гиперзаряд.
@@ -10,6 +10,13 @@
   * все числа - в config.json, файл перечитывается на лету (его будет править LLM-тактик);
   * status.json (раз в секунду) и matches.jsonl (итог каждого матча) - данные для тактика.
 
+v5.5: стабильность и скорость. (1) бой подтверждается и при 1-3 кадрах/с (раньше бот стоял, и игра
+выкидывала за неактивность); (2) надпись «Осталось ...» OCR читает один раз, дальше она узнаётся по
+картинке - OCR в бою больше не занимает процессор; снимок экрана через ADB в бою реже; Windows не
+замедляет процесс бота; (3) ошибка захвата экрана (блокировка, сон) не роняет бота: ждёт и в меню
+ничего не жмёт; пока бот работает, компьютер не засыпает ("keep_awake"); (4) победы и кубки в
+статистике, «ПЕРЕЗАГРУЗИТЬ» после отключения (menus.py); (5) раз в 30 с в лог пишется, на что уходит
+время кадра.
 v5.4: (0) враг вплотную больше не «пропадает»: раньше всех врагов ближе 3.5% ширины к центру своего
 бойца бот считал собой и не бил - теперь собой считается только рамка, почти совпадающая с нашей;
 мало здоровья, но враг РЯДОМ (ближе fight_back_range) -> не убегаем, а деремся: бьём и прыгаем
@@ -68,7 +75,7 @@ import numpy as np
 from ultralytics import YOLO
 
 from live_view import find_bluestacks, client_rect
-from menus import MenuNavigator
+from menus import MenuNavigator, make_ocr
 from obstacles import ObstacleMap
 
 ROOT = os.environ.get("BS_ROOT") or os.path.dirname(os.path.abspath(__file__))  # общая папка бота (задаёт приложение)
@@ -133,6 +140,8 @@ DEFAULT_CFG = {
     "stuck_min_move": 0.012,
     "self_enemy_dist": 0.035,
     "preview_w": 640,
+    "preview_fps": 8,            # как часто обновлять окно с картинкой (на игру бота не влияет)
+    "keep_awake": True,          # пока бот работает, компьютер не засыпает и экран не гаснет
 }
 # режим тактика = множители к базовым числам бойца
 MODE_MULT = {
@@ -378,13 +387,43 @@ class HudWatcher:
         self.frame = None
         self.engine = None
         self.err = None
+        self.kind = None                        # "solo" (бойцов) | "duo" (команд) | "timer" (3 на 3)
+        self.tpl = None                         # (маска надписи, ширина кадра) - по ней узнаём бой без OCR
         try:
-            from rapidocr_onnxruntime import RapidOCR
-            self.engine = RapidOCR()
+            self.engine = make_ocr()
         except Exception as e:                  # нет OCR - проверка выключается, работаем как раньше
             self.err = str(e)
             return
         threading.Thread(target=self._loop, daemon=True).start()
+
+    @staticmethod
+    def _white(img):
+        """Белые буквы надписи (фон карты почти никогда не чисто белый). Масштаб - ширина 960."""
+        h, w = img.shape[:2]
+        roi = cv2.resize(img[:int(0.16 * h), :int(0.45 * w)], None, fx=960 / w, fy=960 / w,
+                         interpolation=cv2.INTER_AREA if w > 960 else cv2.INTER_LINEAR)
+        return cv2.inRange(roi, (205, 205, 205), (255, 255, 255))
+
+    def quick(self, img):
+        """Та же надпись, что прочитал OCR, на том же месте? (доли миллисекунды)"""
+        if self.tpl is None or self.tpl[1] != img.shape[1]:
+            return False
+        t, _, (x, y) = self.tpl
+        m = self._white(img)
+        m = m[max(0, y - 4):y + t.shape[0] + 4, max(0, x - 4):x + t.shape[1] + 4]
+        if m.shape[0] < t.shape[0] or m.shape[1] < t.shape[1] or not m.any():
+            return False
+        return float(cv2.matchTemplate(m, t, cv2.TM_CCOEFF_NORMED).max()) > 0.7
+
+    def learn(self, img, box, k):
+        """Запоминаем слово «Осталось» (левая часть надписи: число справа меняется)."""
+        kk = 960 / img.shape[1] / k                      # из координат OCR в масштаб 960
+        x1, y1 = int(min(q[0] for q in box) * kk), int(min(q[1] for q in box) * kk)
+        x2, y2 = int(max(q[0] for q in box) * kk), int(max(q[1] for q in box) * kk)
+        x2 = x1 + int((x2 - x1) * 0.45)
+        t = self._white(img)[max(0, y1):y2, max(0, x1):x2]
+        if t.size and t.shape[1] > 40 and 0.12 < (t > 0).mean() < 0.8:
+            self.tpl = (t.copy(), img.shape[1], (max(0, x1), max(0, y1)))
 
     def check(self, img):
         h, w = img.shape[:2]
@@ -392,10 +431,14 @@ class HudWatcher:
         for name, (x1, x2, y1, y2) in (("left", (0, .45, 0, .16)), ("center", (.35, .65, 0, .13))):
             crop = cv2.resize(img[int(y1 * h):int(y2 * h), int(x1 * w):int(x2 * w)], None, fx=k, fy=k)
             r, _ = self.engine(crop)
-            for t in (x[1] for x in (r or [])):
-                if name == "left" and HUD_LEFT.search(t.translate(_CYR).lower().replace(" ", "")):
+            for b, t in ((x[0], x[1]) for x in (r or [])):
+                tt = t.translate(_CYR).lower().replace(" ", "")
+                if name == "left" and HUD_LEFT.search(tt):
+                    self.kind = "duo" if re.search(r"k[o0]m", tt) else "solo"
+                    self.learn(img, b, k)
                     return True
                 if name == "center" and HUD_TIMER.match(t.strip()):
+                    self.kind = "timer"
                     return True
         return False
 
@@ -411,6 +454,77 @@ class HudWatcher:
             except Exception:
                 pass
             time.sleep(0.3)
+
+
+class Prof:
+    """На что уходит время кадра. Раз в 30 с - строка в лог."""
+    def __init__(self):
+        self.sum, self.n, self.t, self.last_log = {}, 0, 0.0, time.time()
+        self.text = ""
+
+    def start(self):
+        self.t = time.perf_counter()
+
+    def lap(self, name):
+        t = time.perf_counter()
+        self.sum[name] = self.sum.get(name, 0.0) + t - self.t
+        self.t = t
+
+    def frame(self):
+        self.n += 1
+        if time.time() - self.last_log > 30 and self.n >= 5:
+            total = sum(self.sum.values()) / self.n * 1000
+            self.text = f"кадр {total:.0f} мс: " + ", ".join(
+                f"{k} {v / self.n * 1000:.0f}" for k, v in sorted(self.sum.items(), key=lambda q: -q[1]))
+            log("СКОРОСТЬ " + self.text)
+            self.sum, self.n, self.last_log = {}, 0, time.time()
+
+
+def windows_boost(keep_awake):
+    """Windows 11 замедляет фоновые процессы без активного окна - просим этого не делать.
+    keep_awake: пока процесс жив, не гасить экран и не засыпать (при выходе бота всё возвращается само)."""
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wt.HANDLE
+        me = k32.GetCurrentProcess()
+        k32.SetPriorityClass.argtypes = [wt.HANDLE, wt.DWORD]
+        k32.SetPriorityClass(me, 0x00008000)                       # выше обычного
+
+        class Throttle(ctypes.Structure):
+            _fields_ = [("Version", wt.ULONG), ("ControlMask", wt.ULONG), ("StateMask", wt.ULONG)]
+        st = Throttle(1, 0x1, 0)                                    # EXECUTION_SPEED: не замедлять
+        k32.SetProcessInformation.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD]
+        k32.SetProcessInformation(me, 4, ctypes.byref(st), ctypes.sizeof(st))
+        if keep_awake:
+            k32.SetThreadExecutionState.argtypes = [wt.DWORD]
+            k32.SetThreadExecutionState(0x80000000 | 0x1 | 0x2)     # не спать, экран не гасить
+
+        class Power(ctypes.Structure):
+            _fields_ = [("ac", ctypes.c_ubyte), ("flag", ctypes.c_ubyte), ("pct", ctypes.c_ubyte),
+                        ("saver", ctypes.c_ubyte), ("left", wt.DWORD), ("full", wt.DWORD)]
+        pw = Power()
+        if k32.GetSystemPowerStatus(ctypes.byref(pw)) and pw.ac == 0:
+            log("Ноутбук работает от батареи - видеокарта и процессор замедлены. Подключи зарядку")
+    except Exception as e:
+        log(f"Настройка скорости Windows не удалась: {e}")
+
+
+def battle_gate(battle_ok, me_seen, now, hud_fresh, hud_strict):
+    """Мы в бою? me_seen = [(t, виден ли свой боец)]. -> (в бою, боец виден, но надписи боя нет)
+    Обычно: боец виден в 60% кадров за 1.5 с (минимум 4 кадра). Если кадров мало (1-3 в секунду) - смотрим
+    3 с и хватает двух кадров с бойцом, но надпись «Осталось ...» должна быть прочитана только что."""
+    win = [v for t, v in me_seen if now - t < 1.5]
+    if len(win) >= 4:
+        frac = sum(win) / len(win)
+        if not battle_ok and frac >= 0.6:
+            return (True, False) if hud_fresh else (False, True)
+        return battle_ok and frac >= 0.2, False
+    win = [v for t, v in me_seen if now - t < 3.0]
+    if len(win) < 3:
+        return battle_ok, False
+    if not battle_ok and sum(win) >= 2:
+        return (True, False) if hud_strict else (False, not hud_fresh)
+    return battle_ok and sum(win) > 0, False
 
 
 class CameraMotion:
@@ -585,9 +699,19 @@ def main():
         return
     log(f"Окно: {title}. Бот стартует сам. F8 - пауза, F9 - выход. Режим: {cfg['mode']}")
 
+    windows_boost(cfg["keep_awake"])
+    try:
+        import torch
+        torch.set_num_threads(2)             # считает видеокарта, лишние потоки только мешают эмулятору
+    except Exception:
+        pass
     model = YOLO(MODEL)
     names = model.names
-    sct = mss.MSS() if hasattr(mss, "MSS") else mss.mss()
+    new_sct = lambda: mss.MSS() if hasattr(mss, "MSS") else mss.mss()
+    sct = new_sct()
+    prof = Prof()
+    last_frame_t = time.time()               # когда последний раз получили картинку экрана
+    grab_fail = None                         # с какого момента экран не снимается
     keys = Keys()
     cam = CameraMotion()
     cv2.namedWindow("bot", cv2.WINDOW_NORMAL)
@@ -627,6 +751,10 @@ def main():
         hudw = None
     last_hud_feed = 0.0
     last_hud_warn = 0.0
+    if nav:
+        nav.kind_fn = lambda: hudw.kind if hudw else None
+        nav.battle_slow_fn = lambda: (hudw is not None and time.time() - hudw.ok_t < 1.5
+                                      and time.time() - last.get("me_t", 0) < 1.0)
 
     paused = False
     last = {"fire": 0, "super": 0, "gadget": 0, "hyper": 0, "status": 0, "wander": 0, "cfg": 0}
@@ -659,6 +787,7 @@ def main():
     if nav:
         nav.battle_fn = lambda: battle_ok
         nav.run_forever(lambda: (not paused and not battle_ok and time.time() - battle_lost_since > 2.5
+                                 and time.time() - last_frame_t < 5       # экран не виден - играть не сможем
                                  and not (cfg["max_matches"] and matches_done >= cfg["max_matches"])))
 
     while True:
@@ -679,16 +808,46 @@ def main():
             keys.release_all()
             time.sleep(0.2)
             continue
-        img = np.ascontiguousarray(np.asarray(sct.grab(rect))[:, :, :3])
+        prof.lap("прочее") if prof.t else prof.start()
+        try:
+            img = np.ascontiguousarray(np.asarray(sct.grab(rect))[:, :, :3])
+            if not img[::16, ::16].any():
+                raise RuntimeError("экран чёрный")
+        except Exception as e:               # экран заблокирован, гаснет, сон - ждём, а не падаем
+            keys.release_all()
+            if grab_fail is None:
+                grab_fail = now
+                battle_ok = False
+                log(f"Не вижу экран ({str(e)[:80]}). Жду: разблокируй компьютер, бот продолжит сам")
+            time.sleep(1.0)
+            try:
+                sct.close()
+            except Exception:
+                pass
+            try:
+                sct = new_sct()
+            except Exception:
+                pass
+            continue
+        if grab_fail is not None:
+            log(f"Экран снова видно (не было {now - grab_fail:.0f} с) - продолжаю")
+            grab_fail = None
+            prog, motion, cam.prev = None, [], None      # пауза - не «топтание на месте»
+            focus_window(hwnd, rect)
+        last_frame_t = now
+        prof.lap("захват")
         h, w = img.shape[:2]
         hud = cfg["hud_top"]
         cam_shift = cam.update(img, hud)          # сдвиг карты с прошлого кадра (или None)
         cam_ok = cam_shift is not None
         cdx, cdy = cam_shift if cam_ok else (0.0, 0.0)
+        prof.lap("камера")
         r = model.predict(img, imgsz=960, conf=cfg["conf"], device=0, verbose=False)[0]
+        found = list(zip(r.boxes.xyxy.cpu().numpy(), r.boxes.cls.cpu().numpy(), r.boxes.conf.cpu().numpy()))
+        prof.lap("нейросеть")
 
         dets = []
-        for b, c, s in zip(r.boxes.xyxy.cpu().numpy(), r.boxes.cls.cpu().numpy(), r.boxes.conf.cpu().numpy()):
+        for b, c, s in found:
             x1, y1, x2, y2 = map(float, b)
             if (y1 + y2) / 2 < hud * h:
                 continue
@@ -897,25 +1056,23 @@ def main():
             last_any_det = now
         # --- строгая проверка «мы в бою»: свой боец виден стабильно и это точно не меню ---
         me_seen.append((now, bool(mes)))
-        me_seen = [p_ for p_ in me_seen if now - p_[0] < 1.5]
+        me_seen = [p_ for p_ in me_seen if now - p_[0] < 3.0]
         menu_now = bool(nav) and nav.menu_now()
-        seen_frac = sum(v for _, v in me_seen) / len(me_seen)
-        # надпись боя: проверяем, пока бой не подтверждён, а в бою - раз в ~3 с, чтобы держать подтверждение
-        if hudw and mes and now - last_hud_feed > (0.8 if not battle_ok else 3.0) and now - hudw.ok_t > 2.5:
+        # надпись боя: сначала быстрая проверка по картинке, OCR - только если она не узнала
+        if hudw and hudw.quick(img):
+            hudw.ok_t = now
+        elif hudw and mes and now - last_hud_feed > (0.8 if not battle_ok else 3.0) and now - hudw.ok_t > 2.5:
             hudw.frame = img
             last_hud_feed = now
-        hud_fresh = hudw is None or now - hudw.ok_t < 8.0
+        hud_fresh = hudw is None or now - hudw.ok_t < (4.0 if hudw.tpl else 8.0)
         hud_alive = hudw is None or now - hudw.ok_t < 20.0
-        if menu_now:
+        if menu_now or not hud_alive:
             battle_ok = False
-        elif not battle_ok and len(me_seen) >= 4 and seen_frac >= 0.6:
-            if hud_fresh:
-                battle_ok = True
-            elif now - last_hud_warn > 30:
+        else:
+            battle_ok, no_hud = battle_gate(battle_ok, me_seen, now, hud_fresh, hudw is None or now - hudw.ok_t < 5.0)
+            if no_hud and now - last_hud_warn > 30:
                 last_hud_warn = now
                 log("Вижу бойца, но сверху нет «Осталось ...»/таймера - это лобби или меню, клавиши не жму")
-        elif battle_ok and ((len(me_seen) >= 4 and seen_frac < 0.2) or not hud_alive):
-            battle_ok = False
         if battle_ok:
             battle_lost_since = now
         in_battle = battle_ok
@@ -932,9 +1089,14 @@ def main():
                 focus_window(hwnd, rect)
         if mes:
             last["me_t"] = now
-        # своего бойца нет в кадре дольше 0.3 с - клавиши не жмём вообще (это может быть уже экран итогов)
+        # своего бойца нет в кадре дольше 0.3 с - клавиши не жмём вообще (это может быть уже экран итогов).
+        # При 2-4 кадрах/с один пропущенный кадр - это уже 0.3-0.5 с, поэтому ждём полтора кадра (до 0.8 с)
         active = (user32.GetForegroundWindow() == hwnd and not paused and in_battle
-                  and now - last.get("me_t", 0) < 0.3)
+                  and now - last.get("me_t", 0) < max(0.3, min(0.8, 1.6 / max(fps, 0.5))))
+
+        # надпись «Осталось ...» пропала с экрана - бой кончился, клавиши отпускаем сразу
+        if hudw and hudw.tpl and hudw.kind in ("solo", "duo") and now - hudw.ok_t > 1.5 + 1.6 / max(fps, 1):
+            active = False
 
         # --- учёт матча ---
         if in_battle and match is None:
@@ -1261,7 +1423,7 @@ def main():
             st = {"t": time.strftime("%H:%M:%S"), "active": active, "in_battle": in_battle, "mode": cfg["mode"],
                   "state": state, "me_visible": bool(mes), "enemies": len(enemies), "enemies_reachable": len(enemies_ok),
                   "boxes": len(boxes), "hp": round(hp, 2) if hp is not None else None,
-                  "retreating": retreating, "duel": duel, "fight_back": fight_back, "walls_known": om.walk is not None, "gas_nearest": round(gas_min, 3) if gas_min < 9 else None, "fps": round(fps, 1)}
+                  "retreating": retreating, "duel": duel, "fight_back": fight_back, "walls_known": om.walk is not None, "gas_nearest": round(gas_min, 3) if gas_min < 9 else None, "fps": round(fps, 1), "speed": prof.text}
             try:
                 with open(STATUS_PATH + ".tmp", "w", encoding="utf-8") as f:
                     json.dump(st, f, ensure_ascii=False)
@@ -1273,7 +1435,12 @@ def main():
             log(f"{'АКТИВЕН' if active else 'ждёт  '} {state:30s} hp={hp_txt} враги={len(enemies)} ящики={len(boxes)} "
                 f"газ={gas_txt} keys={''.join(sorted(keys.held)) or '-'} fps={fps:.0f}")
 
-        # --- картинка (рисуем на уменьшенной копии - так быстрее) ---
+        prof.lap("решение")
+        prof.frame()
+        # --- картинка (рисуем на уменьшенной копии и не каждый кадр - так быстрее) ---
+        if now - last.get("vis", 0) < 1.0 / max(cfg["preview_fps"], 1):
+            continue
+        last["vis"] = now
         pw = cfg["preview_w"]
         k = pw / w
         vis = cv2.resize(img, (pw, int(h * k)), interpolation=cv2.INTER_AREA)
@@ -1302,6 +1469,7 @@ def main():
             cv2.imwrite(os.path.join(ROOT, "debug", time.strftime("gas_%H%M%S.jpg")), vis)
         cv2.imshow("bot", vis)
         cv2.waitKey(1)
+        prof.lap("окно")
 
     keys.release_all()
     cv2.destroyAllWindows()
