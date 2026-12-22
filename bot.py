@@ -1,4 +1,4 @@
-"""Brawl Stars bot v6.2 (Эль Примо / Шелли, правила + настройки из config.json).
+"""Brawl Stars bot v6.3 (Эль Примо / Шелли / Эдгар / Джеки, правила + настройки из config.json).
 
 Видит игру через YOLO (models/bs_v1.pt) + цветовую маску ядовитого газа.
 Жмёт клавиши BlueStacks: WASD, Space - атака, E - супер, F - гаджет, Q - гиперзаряд.
@@ -10,6 +10,10 @@
   * все числа - в config.json, файл перечитывается на лету (его будет править LLM-тактик);
   * status.json (раз в секунду) и matches.jsonl (итог каждого матча) - данные для тактика.
 
+v6.3: (1) здоровье числом (hpread.py: цифры над полоской). Осталось не больше "hp_flee" (1000) - отходим и
+лечимся, даже если враг рядом; по пути отстреливаемся, прыгуны (Эль Примо, Эдгар) ещё и отпрыгивают супером;
+отдыхаем до "hp_flee_until" полного здоровья, лучше в кустах; (2) Джеки: бьёт вокруг себя и сквозь стены
+("through_walls"), супер "pull" стягивает врагов - прицел не нужен.
 v6.2: движение. (1) nav.py: карта боя в памяти (стены, газ, ящики, где уже были), маршрут A* по ней, цель
 держим до конца, клавиши меняем, только когда это нужно; убраны случайные прогулки, пять спорящих обходов и
 «поворот раз в секунду» в драке; (2) сдвиг карты меряем по точкам (раньше выходило ~64% настоящего сдвига, и
@@ -92,6 +96,7 @@ from ultralytics import YOLO
 
 from live_view import find_bluestacks, client_rect
 import brain
+from hpread import HpReader
 from menus import MenuNavigator, make_ocr
 from nav import Movers, Nav, lead
 from obstacles import ObstacleMap
@@ -138,13 +143,16 @@ DEFAULT_CFG = {
     "pickup_time": 2.0,          # сколько секунд идём за кубком после сломанного ящика
     "hp_bar_full": 0.054,        # длина полной полоски здоровья (доли ширины), уточняется в матче
     "hp_retreat": 0.40,          # здоровья меньше - отступаем и не атакуем
+    "hp_flee": 1000,             # осталось столько здоровья (ЧИСЛОМ, у любого бойца) или меньше - отходим и лечимся, 0 - выключить
+    "hp_flee_until": 0.45,       # лечимся после этого до такой доли полного здоровья
+    "through_walls": False,      # атака проходит сквозь стены (Джеки)
     "hp_resume": 0.70,           # отступаем, пока не восстановится до этого
     "hp_burst_drop": 1.01,       # потеряли столько за hp_burst_window секунд - тоже отступаем
     "hp_burst_window": 2.0,
     "retreat_min_time": 2.5,
     "confirm_dist": 0.05,        # цель подтверждена, если и в прошлом кадре рядом была такая же
     "attack_conf": 0.45,
-    "super_type": "jump",        # jump - прыжок (Эдгар, Эль Примо), blast - мощный выстрел (Шелли)
+    "super_type": "jump",        # jump - прыжок (Эдгар, Эль Примо), blast - мощный выстрел (Шелли), pull - стянуть врагов к себе (Джеки)
     "super_finish_hp": 0.40,     # враг слабее этого - суперим, чтобы добить
     "super_engage_hp": 0.75,     # прыжок в драку - только если у врага не больше этого (и у нас >= 50%)
     "blast_min_hp": 0.30,        # мощный супер не тратим на почти мёртвого - добьём обычной атакой
@@ -854,6 +862,15 @@ def main():
     if hudw and hudw.engine is None:
         log(f"Нет OCR ({hudw.err}) - бой определяю только по своему бойцу")
         hudw = None
+    try:                     # читаем здоровье той же OCR, что и надпись боя
+        hpr = HpReader(hudw.engine if hudw else make_ocr())
+    except Exception:
+        hpr = HpReader(None)
+    if hpr.rec is None:
+        log("Число здоровья прочитать нечем - сужу только по полоске")
+    critical = False         # здоровья совсем мало: отходим и лечимся
+    critical_t, critical_off = 0.0, 0.0
+    hp_num = None            # здоровье числом
     last_hud_feed = 0.0
     last_hud_warn = 0.0
     if nav:
@@ -1037,11 +1054,17 @@ def main():
         hp = None
         if mes:
             bar = my_hp_bar(img, mes[0][2:6])
+            hpr.feed(img, mes[0][2:6], bar[1][1] if bar else None,
+                     min(1.0, bar[0] / w / (hp_full or cfg["hp_bar_full"])) if bar else None, now)
             if bar and bar[0] / w <= 0.07:
                 L = bar[0] / w
                 hp_full = max(hp_full or cfg["hp_bar_full"], min(L, 0.065)) if L > 0.045 else (hp_full or cfg["hp_bar_full"])
                 hp_hist.append((now, min(1.0, L / hp_full)))
         hp_hist = [p_ for p_ in hp_hist if now - p_[0] < max(cfg["hp_burst_window"], 0.6) + 0.5]
+        hp_num, hp_max = hpr.value(now)
+        if hp_num is not None and hp_max and (hp_num / hp_max < 0.25 or hp_num <= cfg["hp_flee"]):
+            # почти пустая полоска жёлтая или красная, её длине верить нельзя - берём число
+            hp_hist = [p_ for p_ in hp_hist if now - p_[0] >= 0.6] + [(now - 0.01, hp_num / hp_max), (now, hp_num / hp_max)]
         recent = [v for t_, v in hp_hist if now - t_ < 0.6]
         if len(recent) >= 2:
             hp = float(np.median(recent))
@@ -1062,6 +1085,21 @@ def main():
             elif now < retreat_until and hp >= cfg["hp_resume"] and retreat_until - now < cfg["retreat_min_time"] - 1.0:
                 retreat_until = now                              # восстановились - снова в бой
         retreating = now < retreat_until
+        # --- совсем мало здоровья: числом, а если его не прочитать - меньше 1/8 полоски ---
+        if cfg["hp_flee"] > 0 and battle_ok:
+            low_now = hp_num <= cfg["hp_flee"] if hp_num is not None else hpr.full is None and hp is not None and hp < 0.12
+            if low_now and not critical and now > critical_off:
+                critical, critical_t = True, now
+                log(f"МАЛО ЗДОРОВЬЯ ({hp_num if hp_num is not None else format(hp, '.0%')}) - отхожу лечиться")
+                if match and not retreating:
+                    match["retreats"] += 1
+            elif critical and hp is not None and hp >= cfg["hp_flee_until"]:
+                critical = False
+                log("Подлечился - снова в бой")
+            elif critical and now - critical_t > 25:       # не лечится (или здоровье не видно) - не стоять же вечно
+                critical, critical_off = False, now + 10
+        else:
+            critical = False
 
         # --- здоровье врагов (полоска над головой, медиана за 0.5 с по каждому врагу) ---
         new_tracks = []
@@ -1095,12 +1133,14 @@ def main():
         duel = False
         fight_back = False
         fb_hold = now < last.get("fight_back_until", 0)   # начали отбиваться - не бросаем драку из-за мигания врага
-        if retreating and len(enemies) == 1 and hp is not None:
+        if critical:
+            retreating = True                             # тут уже ни дуэлей, ни «отбиваюсь»
+        if retreating and not critical and len(enemies) == 1 and hp is not None:
             e1 = enemy_hp(enemies[0])
             if e1 is not None and e1 < hp:
                 retreating, duel = False, True
         # --- мало здоровья, но враг вплотную: убегать поздно (догонит и добьёт в спину) - деремся ---
-        if retreating and cfg["fight_back"]:
+        if retreating and not critical and cfg["fight_back"]:
             fb_range = max(cfg["fight_back_range"], cfg["attack_range"] * 1.2)
             if enemies and min(math.hypot(center(d)[0] - mx, center(d)[1] - my) for d in enemies) / w < fb_range:
                 retreating, fight_back = False, True
@@ -1241,6 +1281,8 @@ def main():
                      "taps0": dict(keys.taps), "mode": cfg["mode"], "max_enemies": 0}
             om.reset()                       # новая карта: пол и ящики учим заново
             pilot.reset()
+            hpr.reset()
+            critical = False
             lock, movers, following = None, Movers(), False
             guard, trail = BoxGuard(), []
             bush_goal, think_t, advice = None, 0.0, {}
@@ -1390,7 +1432,7 @@ def main():
                 tgt_dist = math.hypot(dx, dy) / w
                 target = (tx, ty)
                 lock = [*pilot.world((tx, ty)), now]
-                sight = tgt_dist < 0.08 or om.los(feet, (tx, ty + fdy))
+                sight = tgt_dist < 0.08 or (cfg["through_walls"] and tgt_dist < R) or om.los(feet, (tx, ty + fdy))
                 if tgt_dist > R * cfg["chase_factor"]:
                     state, move = ("chase" if ally_goal is None or ally_d(tgt) >= 0.15 else "chase-защита"), (dx, dy)
                     way, clinch = (tx, ty + fdy), False
@@ -1430,6 +1472,10 @@ def main():
                         else:          # прыгаем добить раненого или в драку с не слишком здоровым
                             use_super = in_reach and (ehp <= cfg["super_finish_hp"] or fight_back or
                                                       (ehp <= cfg["super_engage_hp"] and (hp is None or hp >= 0.5)))
+                    elif cfg["super_type"] == "pull":      # стянуть к себе: стены не мешают, целиться не надо
+                        near_n = sum(dist_(d) <= cfg["super_max"] for d in enemies_ok)
+                        use_super = tgt_dist <= cfg["super_max"] and (near_n >= 2 or tgt_dist >= cfg["super_min"]) \
+                            and (ehp is None or ehp >= cfg["blast_min_hp"] or tgt_dist > R)
                     else:              # мощный выстрел: не тратим на того, кого добьёт обычная атака
                         use_super = (tgt_dist <= cfg["super_max"] and (ehp is None or ehp >= cfg["blast_min_hp"])
                                      and sight)
@@ -1445,7 +1491,8 @@ def main():
                                 if 0.02 * w < lx < 0.98 * w and hud * h < ly < 0.97 * h and not in_gas(lx, ly):
                                     ax_, ay_ = lx, ly
                                     break
-                        aim_at(rect, ax_, ay_)
+                        if cfg["super_type"] != "pull":
+                            aim_at(rect, ax_, ay_)
                         keys.tap("e"); last["super"] = now
                         if tiles > 0 and cfg["super_type"] == "jump":
                             log(f"СУПЕР: враг {'бежит ' + format(math.hypot(*vel), '.1f') + ' блока/с, прыгаю дальше по его ходу' if vel else 'стоит (или ещё не ясно, куда идёт) - прыгаю прямо на него'}")
@@ -1498,7 +1545,7 @@ def main():
                         keys.tap("space"); last["fire"] = now
                     bar = my_hp_bar(img, tgt[2:6], "red")
                     # глаза тоже говорят «стена» - ждём вдвое меньше
-                    see = tgt_dist < 0.05 or om.los(feet, (tx, ty + fdy))
+                    see = tgt_dist < 0.05 or cfg["through_walls"] or om.los(feet, (tx, ty + fdy))
                     if guard.feed(it, bar[0] / w if bar else None, firing, dt, cfg["box_patience"] * (1.0 if see else 0.5)):
                         def bad_point(x, y):
                             return not (0.03 * w < x < 0.97 * w and hud * h < y < 0.95 * h) or in_gas(x, y)
@@ -1561,7 +1608,7 @@ def main():
                 old_hp = [v for t_, v in hp_hist if 0.8 < now - t_ <= 1.4]
                 hurt = hp is not None and old_hp and float(np.median(old_hp)) - hp > 0.06
                 near_e = [center(d) for d in enemies]
-                if not near_e and last_enemy and now - last_enemy[2] < (6 if hurt else 1.0):
+                if not near_e and last_enemy and now - last_enemy[2] < (6 if hurt else 3.0 if critical else 1.0):
                     near_e = [(last_enemy[0], last_enemy[1])]        # врага не видно, но он только что был тут
                 if near_e:
                     way = pilot.flee(feet, [(x_, y_ + fdy) for x_, y_ in near_e], now, ally_goal)
@@ -1575,7 +1622,24 @@ def main():
                     move = (way[0] - feet[0], way[1] - feet[1])
                 elif not state.startswith("pickup"):
                     move, way = (0.0, 0.0), None         # врагов не видно и не бьют - стоим и восстанавливаемся
+                    if critical and not om.in_bush(feet):    # лечиться спокойнее в кустах
+                        nb = om.nearest_bush(feet, in_gas)
+                        if nb and math.hypot(nb[0] - feet[0], nb[1] - feet[1]) / w < 0.25:
+                            way, move = nb, (nb[0] - feet[0], nb[1] - feet[1])
                 state = f"RETREAT hp={hp:.2f}" if hp is not None else "RETREAT"
+                if critical:
+                    state = f"СПАСАЮСЬ hp={hp_num if hp_num is not None else '?'}"
+                    ce = min(enemies_conf, key=dist_) if enemies_conf else None
+                    if active and ce is not None:
+                        cd = dist_(ce)
+                        # враг достаёт нас - значит, лечения всё равно нет: отходим и стреляем (ходьбе это не мешает)
+                        if cd < R and now - last["fire"] > cfg["fire_every"]:
+                            keys.tap("space"); last["fire"] = now
+                        if cfg["super_type"] == "jump" and cd < 0.2 and way is not None and now - last["super"] > cfg["super_every"]:
+                            d_ = math.hypot(way[0] - feet[0], way[1] - feet[1])
+                            if d_ / w > 0.12:                  # супер, если накопился, - чтобы отпрыгнуть
+                                aim_at(rect, *way)
+                                keys.tap("e"); last["super"] = now
                 target = None
             elif match and hp is not None:
                 match["hp_min"] = min(match["hp_min"], hp)

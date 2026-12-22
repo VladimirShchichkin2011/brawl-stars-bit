@@ -41,6 +41,7 @@ class Nav:
         self.wall = np.zeros((N, N), np.float32)     # > 1 - стена, < 0 - точно пол
         self.gas = np.zeros((N, N), np.float32)      # > 1 - газ (он только наступает, поэтому помним)
         self.bump = np.zeros((N, N), np.float64)     # до какого времени клетка «сюда упёрлись»
+        self.bump_n = np.zeros((N, N), np.float32)   # сколько раз сюда упирались: чем больше, тем вернее, что стена
         self.seen = np.zeros((N, N), np.float32)     # когда проходили рядом (0 - никогда)
         self.path, self.path_goal, self.path_t, self.path_kind = [], None, -1e9, None
         self.cost = None
@@ -161,10 +162,15 @@ class Nav:
         # упираемся снова и снова - стена широкая: каждый раз считаем её шире, а не щупаем по клетке
         self.hits = [t for t in self.hits if now - t < 4.0] + [now]
         n = min(5, len(self.hits))
+        done = set()
         for f in (1.7, 2.5):
             for s in [0.9 * q for q in range(-n, n + 1)]:
                 i, j = self.cell(x + (dx * f - dy * s) * c, y + (dy * f + dx * s) * c)
-                if (i, j) != me:
+                if (i, j) != me and (i, j) not in done:
+                    done.add((i, j))
+                    if self.bump[j, i] <= now:
+                        self.bump_n[j, i] = 0.0
+                    self.bump_n[j, i] += 1.0 if abs(s) < 1 else 0.25         # по бокам - только догадка
                     self.bump[j, i] = now + hold
         self.path_t = self.cost_t = -1e9
         self.dir_t = -1e9                                # направление можно сменить сразу
@@ -192,7 +198,9 @@ class Nav:
             i, j = self.cell(b[0], b[1])
             c[j - 1:j + 2, i - 1:i + 2] = np.maximum(c[j - 1:j + 2, i - 1:i + 2], 0.5 * WALL)
         c[wall > 0] = WALL
-        c[self.bump > now] = 2 * WALL
+        b = self.bump > now
+        # упёрлись со всех сторон - пробуем там, где пробовали меньше, а не давим в одно место
+        c[b] = 2 * WALL * np.minimum(6.0, 0.5 + self.bump_n[b])
         self.cost, self.cost_t, self.wall_m = c, now, wall
         return c
 
@@ -336,7 +344,7 @@ class Nav:
             if (i, j) != me:
                 v = self.cost[j, i]
                 if v >= WALL:
-                    worst = max(worst, 3.0 - 0.5 * f)
+                    worst = max(worst, 3.0 - 0.5 * f + (min(3.0, 0.5 * float(self.bump_n[j, i])) if v > WALL else 0.0))
                 elif self.gas[j, i] > 1.0 and self.gas[me[1], me[0]] <= 1.0:
                     worst = max(worst, 1.0)
             f += 0.7

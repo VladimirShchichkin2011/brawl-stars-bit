@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 PORT = 8765
-APP = "6.2"                 # версия приложения: по ней узнаём, что в фоне осталась старая копия
+APP = "6.3"                 # версия приложения: по ней узнаём, что в фоне осталась старая копия
 PY = os.path.join(ROOT, "yolo-env", "Scripts", "python.exe")
 if not os.path.exists(PY):
     PY = sys.executable.replace("pythonw.exe", "python.exe")
@@ -45,10 +45,11 @@ VERSION_INFO = {
     "v5.6": "Не бьёт ящик через стену: меняет сторону и запоминает, как выглядят стены",
     "v6.0": "Учится на своих матчах, прячется в кустах; командир видит игру, учит и нажимает сам",
     "v6.1": "v6 с исправлениями: медленные модели, победы в паре, место 6",
-    "v6.2": "Новое движение: идёт по маршруту в обход стен, не крутится; прыжок Эль Примо с упреждением (самая новая)",
+    "v6.2": "Новое движение: идёт по маршруту в обход стен, не крутится; прыжок Эль Примо с упреждением",
+    "v6.3": "Видит здоровье числом: на последних 1000 отходит лечиться; новый боец Джеки (самая новая)",
 }
-BRAWLER_NAMES = {"shelly": "Шелли", "edgar": "Эдгар", "el_primo": "Эль Примо"}
-KEEP_ON_SWITCH = ("mode", "auto_menus", "max_matches", "debug_shots", "preview_w", "follow_ally", "brain", "brain_control_every")
+BRAWLER_NAMES = {"shelly": "Шелли", "edgar": "Эдгар", "el_primo": "Эль Примо", "jacky": "Джеки"}
+KEEP_ON_SWITCH = ("mode", "auto_menus", "max_matches", "debug_shots", "preview_w", "follow_ally", "brain", "brain_control_every", "hp_flee")
 MODES = ["auto", "aggressive", "defensive", "farm"]
 BOUNDS = {
     "chase_factor": (0.4, 1.2), "retreat_factor": (0.0, 0.8), "fire_every": (0.2, 1.0),
