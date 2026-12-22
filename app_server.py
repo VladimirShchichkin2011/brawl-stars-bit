@@ -14,11 +14,13 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 PORT = 8765
+APP = "6.1"                 # версия приложения: по ней узнаём, что в фоне осталась старая копия
 PY = os.path.join(ROOT, "yolo-env", "Scripts", "python.exe")
 if not os.path.exists(PY):
     PY = sys.executable.replace("pythonw.exe", "python.exe")
@@ -41,7 +43,8 @@ VERSION_INFO = {
     "v5.4": "Враг рядом при мало здоровья - дерётся, а не бежит; видит врага вплотную",
     "v5.5": "Стабильная для долгой игры: засчитывает победы и кубки, не встаёт при низком FPS",
     "v5.6": "Не бьёт ящик через стену: меняет сторону и запоминает, как выглядят стены",
-    "v6.0": "Учится на своих матчах, прячется в кустах; командир видит игру, учит и нажимает сам (самая новая)",
+    "v6.0": "Учится на своих матчах, прячется в кустах; командир видит игру, учит и нажимает сам",
+    "v6.1": "v6 с исправлениями: медленные модели, победы в паре, место 6 (самая новая)",
 }
 BRAWLER_NAMES = {"shelly": "Шелли", "edgar": "Эдгар", "el_primo": "Эль Примо"}
 KEEP_ON_SWITCH = ("mode", "auto_menus", "max_matches", "debug_shots", "preview_w", "follow_ally", "brain", "brain_control_every")
@@ -161,9 +164,23 @@ def llm_models():
     return [{"id": m.get("id"), "name": m.get("name") or m.get("id")} for m in models if isinstance(m, dict) and m.get("id")]
 
 
-def llm_chat(messages, timeout=60):
+def llm_chat(messages, timeout=180):
     base, model, key = cmd_settings()
     body = {"model": model, "messages": messages, "temperature": 0.3, "stream": False}
+    if CMD.running() and jload(os.path.join(ROOT, "commander_state.json"), {}).get("quick"):
+        body["chat_template_kwargs"] = {"enable_thinking": False}      # командир проверил: так модель отвечает быстрее
+    jsave(os.path.join(ROOT, "chat_busy.json"), {"until": time.time() + timeout})    # командир на это время уступает модель
+    try:
+        return _llm_chat(base, key, body, timeout)
+    except (TimeoutError, urllib.error.URLError) as e:
+        if isinstance(e, urllib.error.HTTPError):
+            raise RuntimeError(f"сервер ответил {e.code}: {e.read().decode(errors='replace')[:200]}") from None
+        raise RuntimeError(f"модель {model} не ответила за {timeout} с. Она слишком медленная или сервер занят - выбери другую") from None
+    finally:
+        jsave(os.path.join(ROOT, "chat_busy.json"), {"until": 0})
+
+
+def _llm_chat(base, key, body, timeout):
     req = urllib.request.Request(base.rstrip("/") + "/api/chat/completions", data=json.dumps(body).encode(),
                                  method="POST", headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -205,7 +222,7 @@ def learning():
     mem = jload(os.path.join(ROOT, "hands_memory.json"), [])
     cst = jload(os.path.join(ROOT, "commander_state.json"), {})
     cfg = jload(CFG, {})
-    return {"report": jload(os.path.join(ROOT, "brain_report.json"), {}),
+    return {"app": APP, "report": jload(os.path.join(ROOT, "brain_report.json"), {}),
             "on": cfg.get("brain", True), "every": cfg.get("brain_control_every", 4),
             "lessons": jlines(os.path.join(ROOT, "lessons.jsonl"))[-12:][::-1],
             "hands": [h for h in jlines(os.path.join(ROOT, "hands_log.jsonl"))[-14:]][::-1],
@@ -272,6 +289,9 @@ def stats():
     for r in res:
         by.setdefault(r.get("brawler") or "?", []).append(r)
 
+    def good(r):                      # в паре всего 5 мест, там хорошо - это топ-2
+        return r["place"] <= (2 if r.get("kind") == "duo" else 4)
+
     def agg(rows):
         n = len(rows)
         if not n:
@@ -292,8 +312,8 @@ def stats():
         return {"cups_hour": cups(3600), "cups_day": cups(86400),
                 "trophies": next((r["trophies"] for r in reversed(rows) if "trophies" in r), None),
                 "total": next((r["total"] for r in reversed(rows) if "total" in r), None),
-                "n": n, "wins": sum(p == 1 for p in pl), "top4": sum(p <= 4 for p in pl),
-                "losses": sum(p >= 5 for p in pl), "avg": round(sum(pl) / n, 2),
+                "n": n, "wins": sum(p == 1 for p in pl), "top4": sum(map(good, rows)),
+                "losses": n - sum(map(good, rows)), "avg": round(sum(pl) / n, 2),
                 "hist": [sum(p == i for p in pl) for i in range(1, 11)]}
     return {"all": agg(res), "by": {b: agg(r) for b, r in by.items()},
             "recent": res[-25:][::-1], "names": BRAWLER_NAMES}
@@ -305,6 +325,7 @@ def state():
     base, model, key = cmd_settings()
     vers = sorted(os.path.basename(d) for d in glob.glob(os.path.join(ROOT, "versions", "*")) if os.path.isdir(d))
     return {
+        "app": APP,
         "bot": {"running": BOT.running(), "info": BOT.info, "since": BOT.started},
         "commander": {"running": CMD.running(), "since": CMD.started},
         "status": jload(os.path.join(ROOT, "status.json"), {}),
@@ -316,7 +337,8 @@ def state():
                       "name": BRAWLER_NAMES.get(os.path.splitext(os.path.basename(p))[0], os.path.splitext(os.path.basename(p))[0])}
                      for p in sorted(glob.glob(os.path.join(ROOT, "presets", "*.json")))],
         "cmd": {"base_url": base, "model": model, "key_set": bool(key),
-                "vision_model": jload(CMD_CFG, {}).get("vision_model", "")},
+                "vision_model": jload(CMD_CFG, {}).get("vision_model", ""),
+                "fast_model": jload(CMD_CFG, {}).get("fast_model", "qwen38-4b-distilled")},
     }
 
 
@@ -426,6 +448,8 @@ class H(BaseHTTPRequestHandler):
                     c["base_url"] = m.group(1) if m else u
                 if req.get("model"):
                     c["model"] = req["model"].strip()
+                if "fast_model" in req:
+                    c["fast_model"] = str(req["fast_model"] or "").strip()
                 if "vision_model" in req:
                     c["vision_model"] = str(req["vision_model"] or "").strip()
                 jsave(CMD_CFG, c)
@@ -481,6 +505,38 @@ def watch_update(srv, born):
             pass
 
 
+def replace_old_server():
+    """На порту сидит прошлая копия приложения со старым кодом (окно закрыли, а она живёт). Если бот не играет -
+    останавливаем её и занимаем место. True - место свободно."""
+    def old(path, body=None):
+        req = urllib.request.Request(f"http://127.0.0.1:{PORT}{path}", data=None if body is None else json.dumps(body).encode(),
+                                     headers={"X-BSBOT": "1", "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return json.loads(r.read().decode())
+    try:
+        st = old("/api/state")
+        if st.get("app") == APP or st.get("bot", {}).get("running"):
+            return False                           # такая же версия или бот сейчас играет - не трогаем
+        if st.get("commander", {}).get("running"):
+            old("/api/commander/stop", {})
+    except Exception:
+        return False                               # это не наше приложение
+    try:
+        if os.name == "nt":
+            out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, creationflags=CREATE_NO_WINDOW).stdout.decode("ascii", "replace")
+            pids = {l.split()[-1] for l in out.splitlines() if len(l.split()) >= 5 and l.split()[1] == f"127.0.0.1:{PORT}"
+                    and l.split()[2] in ("0.0.0.0:0", "*:*")}
+            for pid in pids:
+                if pid.isdigit() and int(pid) not in (0, os.getpid()):
+                    subprocess.run(["taskkill", "/PID", pid, "/F"], capture_output=True, creationflags=CREATE_NO_WINDOW)
+        else:
+            subprocess.run(["fuser", "-k", f"{PORT}/tcp"], capture_output=True)
+        time.sleep(1.0)
+        return True
+    except Exception:
+        return False
+
+
 def main():
     born = time.time()
     try:
@@ -489,6 +545,9 @@ def main():
                 srv = Server(("127.0.0.1", PORT), H)
                 break
             except OSError:
+                if "--restart" not in sys.argv and replace_old_server():
+                    srv = Server(("127.0.0.1", PORT), H)
+                    break
                 if i == 19 or "--restart" not in sys.argv:
                     raise
                 time.sleep(0.5)

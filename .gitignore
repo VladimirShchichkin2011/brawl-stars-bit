@@ -32,3 +32,4 @@ scene.json
 hands_*.json*
 commander_alive.json
 commander_state.json
+chat_busy.json

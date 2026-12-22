@@ -1,4 +1,4 @@
-"""Brawl Stars bot v6.0 (Эль Примо / Шелли, правила + настройки из config.json).
+"""Brawl Stars bot v6.1 (Эль Примо / Шелли, правила + настройки из config.json).
 
 Видит игру через YOLO (models/bs_v1.pt) + цветовую маску ядовитого газа.
 Жмёт клавиши BlueStacks: WASD, Space - атака, E - супер, F - гаджет, Q - гиперзаряд.
@@ -10,6 +10,7 @@
   * все числа - в config.json, файл перечитывается на лету (его будет править LLM-тактик);
   * status.json (раз в секунду) и matches.jsonl (итог каждого матча) - данные для тактика.
 
+v6.1: победы в паре («Твоя команда лучше всех!») и «Место: 6» читаются; командир работает и с медленными моделями.
 v6.0: бот учится. (1) Мозг (brain.py): раз в 3 с выбирает тактику по опыту своих матчей; командир - учитель;
 (2) новая тактика hide - спрятаться в кустах и переждать; (3) карта боя буквами для командира (scene.json);
 (5) снимок экрана - в отдельном потоке, бот его больше не ждёт (кадров в секунду почти вдвое больше);
@@ -1283,6 +1284,8 @@ def main():
             om.reset()                       # новая карта: пол и ящики учим заново
             guard, trail = BoxGuard(), []
             bush_goal, think_t, advice = None, 0.0, {}
+            if hudw:
+                hudw.tpl = None                 # перечитать надпись: «бойцов» (один) или «команд» (пара) - режим мог смениться
             cfg.use(None)
             mind = None
             if cfg["brain"]:
@@ -1351,7 +1354,7 @@ def main():
                        "time": now - match["start"], "hurt": max(0.0, float(np.median(old_)) - hp) if old_ else 0.0,
                        "bush": om.in_bush(feet), "bushes": om.nearest_bush(feet, in_gas) is not None or om.in_bush(feet)}
                 advice = brain.jload(os.path.join(ROOT, "advice.json"), {})
-                fresh = now - advice.get("t", 0) < 7
+                fresh = now - advice.get("t", 0) < 10
                 if mind:
                     a_ = mind.act(sit, now, advice.get("mode") if fresh else None)
                     if a_ != cfg["mode"]:
@@ -1517,7 +1520,7 @@ def main():
                     wander_dir = (math.cos(a), math.sin(a))
                     last["wander"] = now
                 state, move = "wander", wander_dir
-                go = advice.get("go") if mind and mind.ep and mind.ep["arm"] == "learn" and now - advice.get("t", 0) < 6 else None
+                go = advice.get("go") if mind and mind.ep and mind.ep["arm"] == "learn" and now - advice.get("t", 0) < 9 else None
                 if go:                          # командир подсказал, в какую сторону идти
                     gv = (go[0] * w - mx, go[1] * h - my)
                     if math.hypot(*gv) / w > 0.08 and not in_gas(go[0] * w, go[1] * h):

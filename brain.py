@@ -126,7 +126,10 @@ def with_places(episodes, results):
                 best = i
         if best is not None:
             used.add(best)
-            out.append(dict(e, place=ts[best][1]["place"], delta=ts[best][1].get("delta")))
+            r = ts[best][1]
+            # в паре 5 команд: переводим в шкалу 1-10, чтобы сравнивать с одиночным (1,2,3,4,5 -> 1,3,5,7,9)
+            eff = r["place"] * 2 - 1 if r.get("kind") == "duo" else r["place"]
+            out.append(dict(e, place=min(10, eff), raw=r["place"], kind=r.get("kind", "solo"), delta=r.get("delta")))
     return out
 
 
@@ -309,9 +312,13 @@ def train(brawler, log=print):
            "lessons": sum(len(l.get("moments") or []) for l in lessons), "rollbacks": br["rollbacks"]}
     Lall, Call = compare(eps)
     rep["learn"], rep["control"] = [len(Lall), round(float(np.mean(Lall)), 2) if Lall else None], [len(Call), round(float(np.mean(Call)), 2) if Call else None]
+    rep["last"] = [{"t": time.strftime("%H:%M", time.localtime(e["end"])), "arm": e["arm"], "trained": bool(e.get("trained")),
+                    "place": e["raw"], "kind": e["kind"], "delta": e["delta"], "steps": len(e["steps"]),
+                    "tried": sorted({NAMES[s["a"]] for s in e["steps"] if s["s"] != "base" and s["a"] in NAMES})} for e in eps[-15:]][::-1]
     rep["curve"] = [{"i": i, "arm": e["arm"], "trained": bool(e.get("trained")), "place": e["place"]} for i, e in enumerate(eps[-120:])]
     if len(eps) >= MIN_EPISODES:
-        base = eps[-1]["base"] if eps[-1]["base"] in ACTIONS else "auto"
+        base = jload(os.path.join(ROOT, "config.json"), {}).get("mode") or eps[-1]["base"]
+        base = base if base in ACTIONS else "auto"
         X, A, Y, w, _ = dataset(eps, lessons)
         adv = fit(X, A, Y, w, base)
         jsave(model_path(brawler), {"phi": PHI, "base": base, "margin": br["margin"], "episodes": len(eps),

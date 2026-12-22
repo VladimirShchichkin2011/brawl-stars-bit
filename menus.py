@@ -41,7 +41,9 @@ LOBBY_RETAP = 20.0                                      # «ИГРАТЬ» в л
 RESULTS = os.path.join(ROOT, "results.jsonl")
 # OCR путает кириллицу с латиницей: приводим похожие буквы к одному виду
 _LOOK = str.maketrans("оаеёрсхукмтнвпгзиОАЕЁРСХУКМТНВПГЗИбБдДчЧ", "oaeepcxykmthbnr3uoaeepcxykmthbnr3u66dd44")
-WIN_RE = re.compile(r"n[o0][6b]e")                      # «Победа», «Победитель»
+# победа: «Победа», «Твоя команда лучше всех!», «Ты лучше всех!» (OCR: TBon KOMaHAa Jyywe Bcex!)
+WIN_RE = re.compile(r"n[o0][6b]e|y[y4]?[wuш]e?.{0,2}bce[xk]|k[o0]mah?.{1,5}y[y4]?[wuш]")
+_DIGIT = {"g": 6, "b": 6, "6": 6, "s": 5, "z": 2, "q": 9, "i": 1, "l": 1, "|": 1, "!": 1}     # цифра, которую OCR принял за букву
 RELOAD_RE = re.compile(r"epe3a.{0,3}[pr]?y3")           # «ПЕРЕЗАГРУЗИТЬ»
 KICK_LIMIT, KICK_WINDOW = 3, 1800.0
 
@@ -76,9 +78,10 @@ def parse_place(text):
     m = re.search(r"t[o0][:;.,]?(10|[1-9])(?!\d)", t)
     if m:
         return int(m.group(1))
-    if re.search(r"t[o0][:;.,]?[il|!](?![a-z0-9])", t) or WIN_RE.search(t):
+    if WIN_RE.search(t):
         return 1
-    return None
+    m = re.search(r"mect[o0][:;.,]?([a-z|!])(?![a-z0-9])", t)
+    return _DIGIT.get(m.group(1)) if m else None
 
 
 def parse_trophies(text):
@@ -212,14 +215,17 @@ class MenuNavigator:
                 self.log(f"OCR недоступен ({e})")
         return self.ocr
 
-    def read(self, img, box, k):
+    def read(self, img, box, k, soft=False):
         """Текст в области (координаты 1920x1080) -> [(текст, x, y центра)]"""
         eng = self._ocr_engine()
         if eng is None:
             return []
         x1, y1, x2, y2 = box
+        part = img[y1:y2, x1:x2]
+        if soft:                                  # чуть размытую картинку OCR иногда читает лучше, чем чёткую
+            part = cv2.resize(cv2.resize(part, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA), (x2 - x1, y2 - y1))
         try:
-            res, _ = eng(cv2.resize(img[y1:y2, x1:x2], None, fx=k, fy=k, interpolation=cv2.INTER_CUBIC))
+            res, _ = eng(cv2.resize(part, None, fx=k, fy=k, interpolation=cv2.INTER_CUBIC))
         except Exception:
             return []
         return [(t, x1 + sum(p[0] for p in b) / 4 / k, y1 + sum(p[1] for p in b) / 4 / k) for b, t, _ in (res or [])]
@@ -429,8 +435,8 @@ class MenuNavigator:
         if screen == "spectator_exit":
             return True
         if self.place is None:
-            for k in (1.5, 1.0, 0.7):             # на одном масштабе OCR иногда не видит крупный заголовок
-                texts = [t for t, _, _ in self.read(img, (0, 0, 760, 170), k)]
+            for k, soft in ((1.5, False), (1.0, True), (1.5, True), (0.7, False)):   # на одном масштабе OCR иногда слеп
+                texts = [t for t, _, _ in self.read(img, (0, 0, 950, 180), k, soft)]
                 text, self.place = " ".join(texts), parse_place(texts)
                 if self.place is not None or not final:
                     break
@@ -443,7 +449,7 @@ class MenuNavigator:
                     self.place = 1                          # не погиб в одиночном столкновении -> победа
                     self.write_result(img, guess=True)
                 else:
-                    self.log(f"МЕСТО: не прочиталось (текст: «{text[:40]}»), снимок в debug/places/")
+                    self.log(f"МЕСТО: не прочиталось (текст: «{text[:80]}»), снимок в debug/places/")
                 self.place_done = True
                 return True
         if self.place is not None and final:
@@ -476,6 +482,8 @@ class MenuNavigator:
 
     def write_result(self, img, guess=False):
         rec = {"t": time.strftime("%Y-%m-%d %H:%M:%S"), "place": self.place, "brawler": self.brawler_fn()}
+        if self.kind_fn() in ("duo", "timer"):       # в паре мест всего 5: второе - хорошо, четвёртое - плохо
+            rec["kind"] = self.kind_fn()
         if guess:
             rec["guess"] = True
         br = total = delta = None
@@ -495,7 +503,7 @@ class MenuNavigator:
         self.place, self.place_done = None, True
         with open(RESULTS, encoding="utf-8") as f:
             allr = [json.loads(l) for l in f if l.strip()]
-        top4 = sum(r["place"] <= 4 for r in allr) / len(allr)
+        top4 = sum(r["place"] <= (2 if r.get("kind") == "duo" else 4) for r in allr) / len(allr)
         wins = sum(r["place"] == 1 for r in allr)
         cups = "" if delta is None else f", кубки {delta:+d}"
         cups += "" if total is None else f" (всего {total})"
