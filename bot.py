@@ -1,4 +1,4 @@
-"""Brawl Stars bot v5.5 (Эль Примо / Шелли, правила + настройки из config.json).
+"""Brawl Stars bot v5.6 (Эль Примо / Шелли, правила + настройки из config.json).
 
 Видит игру через YOLO (models/bs_v1.pt) + цветовую маску ядовитого газа.
 Жмёт клавиши BlueStacks: WASD, Space - атака, E - супер, F - гаджет, Q - гиперзаряд.
@@ -10,6 +10,9 @@
   * все числа - в config.json, файл перечитывается на лету (его будет править LLM-тактик);
   * status.json (раз в секунду) и matches.jsonl (итог каждого матча) - данные для тактика.
 
+v5.6: стены. (1) Ящик бьём, а его здоровье не падает box_patience секунд - значит, бьём в стену:
+перестаём стрелять, обходим ящик и пробуем с другой стороны; 4 стороны не помогли - на 20 с бросаем;
+(2) выстрелы не прошли или упёрлись - запоминаем цвет стены на весь матч (obstacles.py: blame).
 v5.5: стабильность и скорость. (1) бой подтверждается и при 1-3 кадрах/с (раньше бот стоял, и игра
 выкидывала за неактивность); (2) надпись «Осталось ...» OCR читает один раз, дальше она узнаётся по
 картинке - OCR в бою больше не занимает процессор; снимок экрана через ADB в бою реже; Windows не
@@ -139,6 +142,7 @@ DEFAULT_CFG = {
     "stuck_window": 1.0,
     "stuck_min_move": 0.012,
     "self_enemy_dist": 0.035,
+    "box_patience": 3.0,         # бьём ящик столько секунд, а здоровье не падает -> между нами стена
     "preview_w": 640,
     "preview_fps": 8,            # как часто обновлять окно с картинкой (на игру бота не влияет)
     "keep_awake": True,          # пока бот работает, компьютер не засыпает и экран не гаснет
@@ -527,6 +531,100 @@ def battle_gate(battle_ok, me_seen, now, hud_fresh, hud_strict):
     return battle_ok and sum(win) > 0, False
 
 
+def ang_diff(a, b):
+    return abs((a - b + math.pi) % (2 * math.pi) - math.pi)
+
+
+class BoxGuard:
+    """Следит, падает ли здоровье ящика, пока мы его бьём. Не падает - между нами стена, меняем сторону.
+    Ящики помним в координатах карты 60 с вместе со сторонами, с которых они не пробиваются."""
+    MAX_TRIES = 4
+
+    def __init__(self):
+        self.items = []
+        self.cur = None
+
+    def shift(self, dx, dy):
+        for it in self.items:
+            it["x"] += dx
+            it["y"] += dy
+
+    def pick(self, x, y, w, now):
+        """Запись про этот ящик (новая, если такого ещё не видели)."""
+        self.items = [i for i in self.items if now - i["t"] < 60]
+        it = min(self.items, key=lambda i: math.hypot(i["x"] - x, i["y"] - y), default=None)
+        if it is None or math.hypot(it["x"] - x, it["y"] - y) / w > 0.05:
+            it = {"bad": [], "tries": 0, "goal": None, "until": 0.0, "fire": 0.0, "ref": None, "hp": [], "good": False}
+            self.items.append(it)
+        it["x"], it["y"], it["t"] = x, y, now
+        if it is not self.cur:
+            it["fire"], it["hp"], it["ref"] = 0.0, [], None
+            self.cur = it
+        return it
+
+    @staticmethod
+    def feed(it, ratio, firing, dt, patience):
+        """ratio - длина полоски (None - не видно). True - стреляем впустую."""
+        if ratio is not None:
+            it["hp"] = (it["hp"] + [ratio])[-3:]
+            if len(it["hp"]) == 3:
+                m = sorted(it["hp"])[1]
+                if it["ref"] is None or m > it["ref"]:
+                    it["ref"] = m
+                elif m < it["ref"] * 0.88:            # здоровье упало - попадаем
+                    it["ref"], it["fire"], it["good"] = m, 0.0, True
+        if firing:
+            it["fire"] += dt
+        # полоску не видно (закрыта, вспышки) - ждём дольше: живой ящик под огнём столько не держится
+        return it["fire"] > (patience if it["ref"] is not None else max(8.0, 2 * patience))
+
+    def flank(self, it, me, w, radius, now, bad_point, cost_point):
+        """Не пробивается отсюда: выбираем точку с другой стороны ящика. False - стороны кончились."""
+        it["bad"].append(math.atan2(me[1] - it["y"], me[0] - it["x"]))
+        it["tries"] += 1
+        it["fire"], it["hp"], it["ref"], it["goal"] = 0.0, [], None, None
+        if it["tries"] > self.MAX_TRIES:
+            return False
+        here, best, best_c = it["bad"][-1], None, 1e9
+        for k in range(16):
+            a = k * math.pi / 8
+            if min(ang_diff(a, b) for b in it["bad"]) < math.radians(50):
+                continue
+            x, y = it["x"] + math.cos(a) * radius * w, it["y"] + math.sin(a) * radius * w
+            if bad_point(x, y):
+                continue
+            c = ang_diff(a, here) / math.pi + cost_point(x, y, it["x"], it["y"])
+            if c < best_c:
+                best, best_c = a, c
+        if best is None:
+            return False
+        it["goal"], it["until"] = best, now + 4.0
+        return True
+
+    @staticmethod
+    def flank_step(it, me, w, radius, now):
+        """Куда идти, чтобы сменить сторону. None - пришли (или не смогли), можно снова стрелять."""
+        if it["goal"] is None:
+            return None
+        x, y = it["x"] + math.cos(it["goal"]) * radius * w, it["y"] + math.sin(it["goal"]) * radius * w
+        d = math.hypot(x - me[0], y - me[1]) / w
+        if d < 0.025:
+            it["goal"] = None
+            return None
+        if now > it["until"]:                         # не дошли за 4 с - с той стороны не подойти
+            it["bad"].append(it["goal"])
+            it["goal"] = None
+            return None
+        # идём по дуге вокруг ящика, а не сквозь него
+        a_me = math.atan2(me[1] - it["y"], me[0] - it["x"])
+        turn = (it["goal"] - a_me + math.pi) % (2 * math.pi) - math.pi
+        if abs(turn) > math.radians(50):
+            a = a_me + math.copysign(math.radians(45), turn)
+            r = radius * 1.15
+            x, y = it["x"] + math.cos(a) * r * w, it["y"] + math.sin(a) * r * w
+        return x, y
+
+
 class CameraMotion:
     """Сдвиг карты между кадрами (phase correlation). Камера держит бойца в центре,
     поэтому реальное движение бойца ~ сдвиг карты + сдвиг бойца на экране."""
@@ -697,7 +795,7 @@ def main():
     if hwnd is None:
         log("Не нашёл окно BlueStacks")
         return
-    log(f"Окно: {title}. Бот стартует сам. F8 - пауза, F9 - выход. Режим: {cfg['mode']}")
+    log(f"Версия {__doc__.split('(')[0].split('bot')[-1].strip()}, окно: {title}. Бот стартует сам. F8 - пауза, F9 - выход. Режим: {cfg['mode']}")
 
     windows_boost(cfg["keep_awake"])
     try:
@@ -711,6 +809,8 @@ def main():
     sct = new_sct()
     prof = Prof()
     last_frame_t = time.time()               # когда последний раз получили картинку экрана
+    guard = BoxGuard()                       # бьём ящик или стену перед ним?
+    trail = []                               # [x, y, t] - где мы недавно шли (на экране): там точно пол
     grab_fail = None                         # с какого момента экран не снимается
     keys = Keys()
     cam = CameraMotion()
@@ -1003,7 +1103,13 @@ def main():
                 gas_away = norm((float((dx[far] / (dist[far] * w) * wgt).sum()),
                                  float((dy[far] / (dist[far] * w) * wgt).sum())))
 
-        om.update(img, feet, [d[2:6] for d in dets], now, hud, gmask)
+        for tr_ in trail:
+            tr_[0] += cdx; tr_[1] += cdy
+        trail = [tr_ for tr_ in trail if now - tr_[2] < 6.0][-60:]
+        if mes and (not trail or math.hypot(feet[0] - trail[-1][0], feet[1] - trail[-1][1]) / w > 0.01):
+            trail.append([feet[0], feet[1], now])
+        guard.shift(cdx, cdy)
+        om.update(img, feet, [d[2:6] for d in dets], now, hud, gmask, [(t_[0], t_[1]) for t_ in trail])
 
         def in_gas(x, y):
             """Цель в газе или у самого газа, либо дорога к ней идёт через газ."""
@@ -1102,6 +1208,8 @@ def main():
         if in_battle and match is None:
             match = {"start": now, "gas_time": 0.0, "fight_time": 0.0, "stuck": 0, "retreats": 0, "hp_min": 1.0,
                      "taps0": dict(keys.taps), "mode": cfg["mode"], "max_enemies": 0}
+            om.reset()                       # новая карта: пол и ящики учим заново
+            guard, trail = BoxGuard(), []
             log(f"--- матч начался --- (боец в настройках: {cfg['brawler']}; другой боец - запусти brawler.bat)")
             if cfg["debug_shots"] == "last_match":
                 clean_debug()                    # храним снимки только последнего матча
@@ -1207,6 +1315,10 @@ def main():
             elif boxes_ok and (ally_goal is None or min(math.hypot(center(d)[0] - mx, center(d)[1] - my)
                                                          for d in boxes_ok) / w < cfg["ally_box_range"]):
                 tgt = min(boxes_ok, key=lambda d: math.hypot(center(d)[0] - mx, center(d)[1] - my))
+                if guard.cur and guard.cur["goal"] is not None and now - guard.cur["t"] < 1.0:
+                    # обходим ящик - не переключаемся на соседний, пока не попробовали с другой стороны
+                    same = [d for d in boxes_ok if math.hypot(center(d)[0] - guard.cur["x"], center(d)[1] - guard.cur["y"]) / w < 0.05]
+                    tgt = same[0] if same else tgt
                 tx, ty = center(tgt)
                 dx, dy = tx - mx, ty - my
                 tgt_dist = math.hypot(dx, dy) / w
@@ -1214,8 +1326,38 @@ def main():
                 state = f"box d={tgt_dist:.2f}"
                 move = (dx, dy) if tgt_dist > R * 0.5 else (0.0, 0.0)
                 box_track = [tx, ty, now]
-                if active and tgt in boxes_conf and not retreating and tgt_dist < R and now - last["fire"] > cfg["fire_every"]:
-                    keys.tap("space"); last["fire"] = now
+                it = guard.pick(tx, ty, w, now)
+                ring_r = max(0.055, min(0.08, R * 0.5))
+                step = guard.flank_step(it, (mx, my), w, ring_r, now)
+                if step is not None:
+                    state = f"box-обход {it['tries']}/{guard.MAX_TRIES} d={tgt_dist:.2f}"
+                    move, target = (step[0] - mx, step[1] - my), None
+                elif active and not retreating:
+                    firing = tgt in boxes_conf and tgt_dist < R
+                    if firing and now - last["fire"] > cfg["fire_every"]:
+                        keys.tap("space"); last["fire"] = now
+                    bar = my_hp_bar(img, tgt[2:6], "red")
+                    # глаза тоже говорят «стена» - ждём вдвое меньше
+                    fdy = feet[1] - my
+                    see = tgt_dist < 0.05 or om.los(feet, (tx, ty + fdy))
+                    if guard.feed(it, bar[0] / w if bar else None, firing, dt, cfg["box_patience"] * (1.0 if see else 0.5)):
+                        def bad_point(x, y):
+                            return not (0.03 * w < x < 0.97 * w and hud * h < y < 0.95 * h) or in_gas(x, y)
+
+                        def cost_point(x, y, bx, by):
+                            if om.walk is None:
+                                return 0.0
+                            return (1.5 if om._is_wall(x * om.s, (y + fdy) * om.s) else 0.0) \
+                                + (0.8 if not om.los((x, y + fdy), (bx, by + fdy)) else 0.0)
+                        if om.blame(feet, (tx, ty + fdy), 2):
+                            log("Запомнил, как выглядят стены на этой карте")
+                        if guard.flank(it, (mx, my), w, ring_r, now, bad_point, cost_point):
+                            log(f"Бью ящик, а здоровье не падает - там стена. Меняю сторону ({it['tries']}/{guard.MAX_TRIES})")
+                        else:
+                            log("Ящик не пробить ни с одной стороны - бросаю его на 20 с")
+                            it["tries"], it["bad"], it["goal"] = 0, [], None
+                            ignore.append([tx, ty, now + 20.0])
+                            last["wander"] = 0
             elif ally_goal is not None:
                 ax_, ay_ = ally_goal
                 ad = math.hypot(ax_ - mx, ay_ - my) / w
@@ -1327,6 +1469,9 @@ def main():
                 world = math.hypot(me_shift[0] - cam_sum[0], me_shift[1] - cam_sum[1]) / w
                 if world < cfg["stuck_min_move"] * (0.6 if escaping else 1.0):
                     steer.on_stuck(math.atan2(move[1], move[0]), w, now)
+                    a_ = math.atan2(move[1], move[0])        # упёрлись: что перед нами?
+                    om.blame((feet[0] + math.cos(a_) * 0.02 * w, feet[1] + math.sin(a_) * 0.02 * w),
+                             (feet[0] + math.cos(a_) * 0.06 * w, feet[1] + math.sin(a_) * 0.06 * w), 1)
                     if escaping:
                         a0 = math.atan2(move[1], move[0])
                         if escape_hold and now < escape_hold[1] + 1.0:

@@ -39,7 +39,8 @@ VERSION_INFO = {
     "v5.2": "Всё из v5.1 + держится рядом с союзником в дуо/трио",
     "v5.3": "С друзьями сам жмёт «ГОТОВО» (F), не жмёт лишнего в лобби, в бою защищает союзника",
     "v5.4": "Враг рядом при мало здоровья - дерётся, а не бежит; видит врага вплотную",
-    "v5.5": "Стабильная для долгой игры: засчитывает победы и кубки, не встаёт при низком FPS (самая новая)",
+    "v5.5": "Стабильная для долгой игры: засчитывает победы и кубки, не встаёт при низком FPS",
+    "v5.6": "Не бьёт ящик через стену: меняет сторону и запоминает, как выглядят стены (самая новая)",
 }
 BRAWLER_NAMES = {"shelly": "Шелли", "edgar": "Эдгар", "el_primo": "Эль Примо"}
 KEEP_ON_SWITCH = ("mode", "auto_menus", "max_matches", "debug_shots", "preview_w", "follow_ally")
@@ -408,16 +409,51 @@ def open_window():
         webbrowser.open(url)
 
 
+class Server(ThreadingHTTPServer):
+    allow_reuse_address = os.name != "nt"      # в Windows иначе два приложения сядут на один порт, и ответит старое
+    restart = False
+
+
+def watch_update(srv, born):
+    """Файл приложения обновился, а оно работает в фоне со старым кодом - перезапускаемся (когда всё выключено)."""
+    while True:
+        time.sleep(3)
+        try:
+            if os.path.getmtime(__file__) > born and not BOT.running() and not CMD.running():
+                time.sleep(2)                                      # дождаться, пока файл допишется
+                with open(__file__, encoding="utf-8") as f:
+                    compile(f.read(), __file__, "exec")            # битый файл не запускаем
+                srv.restart = True
+                srv.shutdown()                                     # main() запустит новую копию
+                return
+        except (OSError, SyntaxError):
+            pass
+
+
 def main():
+    born = time.time()
     try:
-        srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)
+        for i in range(20 if "--restart" in sys.argv else 1):
+            try:
+                srv = Server(("127.0.0.1", PORT), H)
+                break
+            except OSError:
+                if i == 19 or "--restart" not in sys.argv:
+                    raise
+                time.sleep(0.5)
     except OSError:                 # уже запущено - просто открываем окно
-        open_window()
+        if "--no-window" not in sys.argv:
+            open_window()
         return
+    threading.Thread(target=watch_update, args=(srv, born), daemon=True).start()
     if "--no-window" not in sys.argv:
         threading.Timer(0.5, open_window).start()
     print(f"BS Bot: http://127.0.0.1:{PORT}/")
     srv.serve_forever()
+    srv.server_close()
+    if srv.restart:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "--no-window", "--restart"], cwd=ROOT,
+                         creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0)
 
 
 if __name__ == "__main__":

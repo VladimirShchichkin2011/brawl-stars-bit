@@ -122,6 +122,7 @@
             <div>Здоровье</div><div><div class="hpbar"><i id="sHp"></i></div></div>
             <div>Враги</div><div id="sEn">—</div>
             <div>Газ</div><div id="sGas">—</div>
+            <div>Играет версия</div><div id="sVer">—</div>
             <div>Режим</div><div id="sMode">—</div>
             <div>FPS</div><div id="sFps">—</div>
           </div>
@@ -220,6 +221,11 @@ async function refresh() {
   btnCmd.textContent = S.commander.running ? "■ Остановить командира" : "▶ Запустить командира"; btnCmd.className = S.commander.running ? "red" : "green";
   selBrawler = S.config.brawler;
   document.querySelectorAll("#brawlers .chip").forEach(c => c.classList.toggle("sel", c.dataset.id === selBrawler));
+  // появилась новая версия бота, а окно не закрывали - добавляем её в список и выбираем
+  if (S.versions.length && S.versions.length > version.options.length) {
+    fillVersions(); toast("Новая версия бота: " + version.value + (S.bot.running ? " - перезапусти бота" : ""));
+  }
+  sVer.textContent = S.bot.running ? (S.bot.info || "—") : "—";
   if (document.activeElement !== mode) mode.value = S.config.mode || "auto";
   const st = S.status || {}, fresh = S.status_age !== null && S.status_age < 5 && S.bot.running;
   sState.textContent = fresh ? (st.state || "—") : (S.bot.running ? "запускается..." : "бот не запущен");
@@ -229,11 +235,14 @@ async function refresh() {
   sGas.textContent = fresh ? (st.gas_nearest == null ? "далеко" : st.gas_nearest) : "—";
   sMode.textContent = S.config.mode || "—"; sFps.textContent = fresh ? st.fps : "—";
 }
-function init() {
-  inited = true;
+function fillVersions() {
   version.innerHTML = S.versions.map(v => `<option value="${v.id}">${v.id}</option>`).join("") || `<option value="">bot.py</option>`;
   if (S.versions.length) version.value = S.versions[S.versions.length - 1].id;   // самая новая
   version.onchange = () => verInfo.textContent = (S.versions.find(v => v.id === version.value) || {}).info || ""; version.onchange();
+}
+function init() {
+  inited = true;
+  fillVersions();
   yolo.innerHTML = S.yolo_models.map(m => `<option>${m}</option>`).join("");
   brawlers.innerHTML = S.brawlers.map(b => `<span class="chip" data-id="${b.id}">${b.name}</span>`).join("");
   document.querySelectorAll("#brawlers .chip").forEach(c => c.onclick = async () => {

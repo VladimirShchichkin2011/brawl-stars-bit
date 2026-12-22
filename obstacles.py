@@ -4,6 +4,9 @@
 это и есть «пол этой карты»; всё заметно другого цвета - преграда. Кусты (зелёные)
 проходимы и пули не держат. Модель пола обновляется раз в секунду и только если
 вокруг нас не вспышка/эффект (иначе пол «перекрасится» в цвет взрыва).
+v5.6: когда стена рядом, её цвет тоже попадает в «пол», и бот переставал видеть все такие стены.
+Теперь учимся на опыте: выстрелы не долетели до ящика или упёрлись при ходьбе (blame) -> цвет того, что
+было на пути, - стена до конца матча; а цвет, по которому мы ХОДИЛИ (след бойца на экране), - точно пол.
 
 Даёт три вещи:
   * free(угол)   - сколько можно пройти в эту сторону до преграды;
@@ -23,6 +26,9 @@ class ObstacleMap:
     def __init__(self):
         self.floor = None         # центры цветов пола (Lab)
         self.floor_t = -1e9
+        self.sure = np.zeros((0, 3), np.float32)     # цвета, по которым ходили (точно пол)
+        self.walls = []           # [цвет, голоса] - цвета преград, которые нас остановили
+        self.lab = self.ok = None # последняя картинка (для blame)
         self.walk = None          # маска проходимости на картинке SW
         self.s = 1.0
         self.prev_ang = None
@@ -30,8 +36,89 @@ class ObstacleMap:
         self.side_until = 0.0
         self.side_since = 0.0
 
+    def reset(self):
+        """Новый матч - другая карта: цвета пола учим заново."""
+        self.floor, self.floor_t, self.walk, self.side = None, -1e9, None, 0
+        self.sure, self.walls, self.lab = np.zeros((0, 3), np.float32), [], None
+
+    def _banned(self, c):
+        return any(v >= 2 and np.linalg.norm(c - wc) < 12 for wc, v in self.walls)
+
+    def _apply(self, centers):
+        """Пол = точно пол + цвета вокруг нас, кроме известных цветов стен."""
+        keep = [c for c in centers if not self._banned(c)]
+        f = np.array(keep, np.float32).reshape(-1, 3)
+        f = np.vstack([self.sure, f]) if len(self.sure) else f
+        if len(f):
+            self.floor = f
+
+    def blame(self, a, b, votes):
+        """Между точками экрана a и b что-то не пропустило нас (или пули). Чей это цвет? votes: 2 - верим
+        сразу (выстрелы), 1 - нужно два раза (упёрлись). -> True, если узнали новый цвет стены."""
+        if self.lab is None or self.floor is None or not len(self.sure):
+            return False                  # пока не знаем точно, что такое пол, никого не обвиняем
+        H, W = self.ok.shape
+        n = max(4, int(math.hypot(b[0] - a[0], b[1] - a[1]) * self.s))
+        pts = []
+        for k in range(n + 1):
+            x, y = int((a[0] + (b[0] - a[0]) * k / n) * self.s), int((a[1] + (b[1] - a[1]) * k / n) * self.s)
+            if 1 <= x < W - 1 and 1 <= y < H - 1 and self.ok[y, x]:
+                pts.append(self.lab[y - 1:y + 2, x - 1:x + 2].reshape(-1, 3).mean(axis=0))
+        if len(pts) < 4:
+            return False
+        pts = np.array(pts, np.float32)
+        sus = pts[self._dist(pts, self.sure) > 9]            # по остальным цветам мы ходили
+        if len(sus) < max(3, 0.12 * len(pts)):
+            return False
+        # самый частый цвет среди подозрительных
+        close = np.linalg.norm(sus[:, None] - sus[None], axis=2) < 9
+        i = int(close.sum(axis=1).argmax())
+        c = sus[close[i]].mean(axis=0)
+        for w in self.walls:
+            if np.linalg.norm(w[0] - c) < 12:
+                was = w[1]
+                w[1] += votes
+                new = was < 2 <= w[1]
+                break
+        else:
+            self.walls = self.walls[-11:] + [[c, votes]]
+            new = votes >= 2
+        if new:
+            self._apply(self.floor[len(self.sure):])
+        return new
+
+    @staticmethod
+    def _dist(a, centers):
+        return np.min(np.linalg.norm(a[:, None, :] - centers[None], axis=2), axis=1)
+
+    def _learn(self, samples, lab, ok, me, trail, now):
+        """samples - цвета вокруг ног, trail - точки экрана, где мы недавно шли (там точно пол)."""
+        H, W = ok.shape
+        walked = []
+        for x, y in trail or ():
+            x, y = int(x * self.s), int(y * self.s)
+            if 2 <= x < W - 2 and 2 <= y < H - 2 and math.hypot(x - me[0], y - me[1]) > 0.045 * W and ok[y, x]:
+                walked.append(lab[y - 1:y + 2, x - 1:x + 2].reshape(-1, 3))
+        if len(walked) >= 4:
+            walked = np.concatenate(walked)
+            crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 15, 1.0)
+            _, lb, cc = cv2.kmeans(walked, min(3, len(walked)), None, crit, 1, cv2.KMEANS_PP_CENTERS)
+            sh = np.bincount(lb.ravel(), minlength=len(cc)) / len(walked)
+            for c, q in zip(cc, sh):
+                if q < 0.25:                              # край стены рядом со следом - не считаем
+                    continue
+                if not len(self.sure) or self._dist(c[None], self.sure)[0] > 6:
+                    self.sure = np.vstack([self.sure, c[None]])[-10:]
+                self.walls = [w for w in self.walls if np.linalg.norm(w[0] - c) >= 8]   # ходим по нему - не стена
+        crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 15, 1.0)
+        _, labels, centers = cv2.kmeans(samples, 4, None, crit, 1, cv2.KMEANS_PP_CENTERS)
+        share = np.bincount(labels.ravel(), minlength=4) / len(samples)
+        # вокруг нас вспышка/эффект? Тогда старый пол не трогаем
+        if self.floor is None or (self._dist(samples, self.floor) < 18).mean() > 0.35:
+            self._apply(centers[share > 0.12])
+
     # ---------- построение маски ----------
-    def update(self, img, me_xy, boxes, now, hud_top=0.13, gas=None):
+    def update(self, img, me_xy, boxes, now, hud_top=0.13, gas=None, trail=None):
         h, w = img.shape[:2]
         s = SW / w
         self.s, self.w = s, w
@@ -58,17 +145,11 @@ class ObstacleMap:
             if len(samples) > 60:
                 if len(samples) > 600:
                     samples = samples[np.random.choice(len(samples), 600, replace=False)]
-                crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 15, 1.0)
-                _, labels, centers = cv2.kmeans(samples, 4, None, crit, 1, cv2.KMEANS_PP_CENTERS)
-                counts = np.bincount(labels.ravel(), minlength=4) / len(samples)
-                new_floor = centers[counts > 0.12]
-                if self.floor is None:
-                    self.floor = new_floor
-                else:
-                    # вокруг нас вспышка/эффект? Тогда старый пол не трогаем
-                    d_old = np.min(np.linalg.norm(samples[:, None, :] - self.floor[None], axis=2), axis=1)
-                    if (d_old < 18).mean() > 0.35:
-                        self.floor = new_floor
+                ok = np.ones((H, W), bool) if not gas_ok else gas == 0
+                for (x1, y1, x2, y2) in boxes:
+                    ok[int(max(0, y1 * s)):int(y2 * s) + 1, int(max(0, x1 * s)):int(x2 * s) + 1] = False
+                self._learn(samples, lab, ok, (mx, my), trail, now)
+                self.lab, self.ok = lab, ok
                 self.floor_t = now
 
         if self.floor is None:
@@ -76,6 +157,10 @@ class ObstacleMap:
             return None
         d = np.min(np.linalg.norm(lab[:, :, None, :] - self.floor[None, None], axis=3), axis=2)
         walk = d < 18
+        bad = [w[0] for w in self.walls if w[1] >= 2]
+        if bad:                                          # ближе к цвету известной стены, чем к полу
+            dw = np.min(np.linalg.norm(lab[:, :, None, :] - np.array(bad, np.float32)[None, None], axis=3), axis=2)
+            walk &= ~((dw < 14) & (dw < d))
         hsv = cv2.cvtColor(sm, cv2.COLOR_BGR2HSV)
         walk |= cv2.inRange(hsv, (35, 90, 40), (85, 255, 170)) > 0          # кусты
         if gas is not None and gas.shape == walk.shape:
@@ -179,5 +264,5 @@ class ObstacleMap:
         if self.walk is None:
             return vis
         m = cv2.resize((~self.walk).astype(np.uint8), (vis.shape[1], vis.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
-        vis[m] = (vis[m] * 0.6 + np.array([0, 0, 160]) * 0.4).astype(np.uint8)
+        vis[m] = (vis[m] * 0.55 + np.array([0, 0, 255]) * 0.45).astype(np.uint8)
         return vis
