@@ -10,11 +10,10 @@ v5.6: когда стена рядом, её цвет тоже попадает 
 
 Даёт три вещи:
   * free(угол)   - сколько можно пройти в эту сторону до преграды;
-  * heading(...) - курс к цели в обход видимых преград;
+  * known        - где картинке можно верить (без кнопок, бойцов и газа) - для карты в nav.py;
   * los(a, b)    - есть ли прямая видимость (не стреляем в стену).
 """
 import math
-import time
 
 import cv2
 import numpy as np
@@ -32,14 +31,12 @@ class ObstacleMap:
         self.bush = None          # маска кустов
         self.walk = None          # маска проходимости на картинке SW
         self.s = 1.0
-        self.prev_ang = None
-        self.side = 0             # сторона обхода, которую держим (не дёргаемся влево-вправо)
-        self.side_until = 0.0
-        self.side_since = 0.0
+        self.known = None         # где на картинке SW видно саму карту
+        self.lut = None           # (подпись цветов, таблица «цвет -> пол ли») - вместо счёта по каждому пикселю
 
     def reset(self):
         """Новый матч - другая карта: цвета пола учим заново."""
-        self.floor, self.floor_t, self.walk, self.side = None, -1e9, None, 0
+        self.floor, self.floor_t, self.walk, self.known = None, -1e9, None, None
         self.sure, self.walls, self.lab = np.zeros((0, 3), np.float32), [], None
 
     def _banned(self, c):
@@ -156,12 +153,7 @@ class ObstacleMap:
         if self.floor is None:
             self.walk = None
             return None
-        d = np.min(np.linalg.norm(lab[:, :, None, :] - self.floor[None, None], axis=3), axis=2)
-        walk = d < 18
-        bad = [w[0] for w in self.walls if w[1] >= 2]
-        if bad:                                          # ближе к цвету известной стены, чем к полу
-            dw = np.min(np.linalg.norm(lab[:, :, None, :] - np.array(bad, np.float32)[None, None], axis=3), axis=2)
-            walk &= ~((dw < 14) & (dw < d))
+        walk = self._table()[(sm[:, :, 0] >> 3).astype(np.int32) << 10 | (sm[:, :, 1] >> 3).astype(np.int32) << 5 | sm[:, :, 2] >> 3]
         hsv = cv2.cvtColor(sm, cv2.COLOR_BGR2HSV)
         bush = cv2.inRange(hsv, (35, 90, 40), (85, 255, 170))                # кусты
         self.bush = cv2.morphologyEx(bush, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8)) > 0
@@ -169,6 +161,15 @@ class ObstacleMap:
         walk |= bush > 0
         if gas is not None and gas.shape == walk.shape:
             walk |= cv2.dilate(gas, np.ones((5, 5), np.uint8)) > 0           # в газе стен не видно - не выдумываем
+        known = np.ones((H, W), bool)
+        if gas is not None and gas.shape == walk.shape:
+            known &= cv2.dilate(gas, np.ones((7, 7), np.uint8)) == 0
+        known[: int(H * hud_top) + 1] = False
+        known[int(H * 0.72):, : int(W * 0.18)] = False
+        known[int(H * 0.62):, int(W * 0.68):] = False
+        for (x1, y1, x2, y2) in boxes:
+            known[max(0, int(y1 * s) - 6):int(y2 * s) + 2, max(0, int(x1 * s) - 2):int(x2 * s) + 3] = False
+        self.known = known
         walk[: int(H * hud_top)] = True                                      # интерфейс сверху
         walk[int(H * 0.72):, : int(W * 0.18)] = True                         # джойстик слева
         walk[int(H * 0.62):, int(W * 0.68):] = True                          # кнопки справа
@@ -187,6 +188,22 @@ class ObstacleMap:
             return None
         self.walk = walk
         return walk
+
+    def _table(self):
+        """Для каждого из 32х32х32 цветов: пол или нет. Пересчитываем, только когда узнали новые цвета."""
+        bad = [c[0] for c in self.walls if c[1] >= 2]
+        sig = (self.floor.tobytes(), len(bad))
+        if self.lut is None or self.lut[0] != sig:
+            v = (np.arange(32, dtype=np.uint8) << 3) + 4
+            b, g, r = np.meshgrid(v, v, v, indexing="ij")
+            lab = cv2.cvtColor(np.stack([b, g, r], -1).reshape(-1, 1, 3), cv2.COLOR_BGR2LAB).reshape(-1, 3).astype(np.float32)
+            d = np.min(np.linalg.norm(lab[:, None] - self.floor[None], axis=2), axis=1)
+            ok = d < 18
+            if bad:                                      # ближе к цвету известной стены, чем к полу
+                dw = np.min(np.linalg.norm(lab[:, None] - np.array(bad, np.float32)[None], axis=2), axis=1)
+                ok &= ~((dw < 14) & (dw < d))
+            self.lut = (sig, ok)
+        return self.lut[1]
 
     # ---------- кусты и карта для командира ----------
     def in_bush(self, p):
@@ -280,45 +297,6 @@ class ObstacleMap:
             return True
         walls = sum(self._is_wall(x0 + (x1 - x0) * t / n, y0 + (y1 - y0) * t / n) for t in range(3, n - 2))
         return walls / max(1, n - 5) < 0.2
-
-    def heading(self, me_xy, goal_ang, goal_dist, look=0.20, now=None):
-        """Курс к цели в обход видимых преград (упрощённое «векторное поле»).
-        Прямо свободно - идём прямо. Нет - выбираем ближайшее к цели свободное направление.
-        Сторону обхода (слева/справа от стены) держим ~1.5 с: раньше она менялась каждый кадр,
-        и боец топтался у стены туда-сюда."""
-        now = time.time() if now is None else now
-        if self.walk is None:
-            return goal_ang, False
-        need = min(goal_dist, 0.06)
-        if self.free(me_xy, goal_ang, need + 0.01) >= need:
-            self.prev_ang = goal_ang
-            if now > self.side_until - 1.0:      # прямо свободно уже какое-то время - обход закончен
-                self.side = 0
-            return goal_ang, False
-        committed = self.side and now < self.side_until
-        best, best_sc, best_sd = goal_ang, -9.0, 0
-        for k in range(32):
-            a = goal_ang + (k - 16) * math.pi / 16
-            fr = self.free(me_xy, a, look)
-            if fr < 0.04:
-                continue
-            diff = (a - goal_ang + math.pi) % (2 * math.pi) - math.pi
-            sd = 0 if abs(diff) < 1e-6 else (1 if diff > 0 else -1)
-            sc = math.cos(diff) + 0.6 * fr / look
-            if self.prev_ang is not None and abs((a - self.prev_ang + math.pi) % (2 * math.pi) - math.pi) < math.radians(25):
-                sc += 0.25
-            if committed and sd == -self.side:
-                # другая сторона - только если на нашей совсем глухо (или обходим уже очень долго)
-                sc -= 2.5 if now - self.side_since < 6.0 else 0.9
-            if sc > best_sc:
-                best, best_sc, best_sd = a, sc, sd
-        if best_sd:
-            if best_sd != self.side:
-                self.side = best_sd
-                self.side_since = now
-            self.side_until = now + 1.5
-        self.prev_ang = best
-        return best, True
 
     def overlay(self, vis):
         """Подкрашиваем преграды на предпросмотре (vis - уменьшенная картинка)."""

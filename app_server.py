@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 PORT = 8765
-APP = "6.1"                 # версия приложения: по ней узнаём, что в фоне осталась старая копия
+APP = "6.2"                 # версия приложения: по ней узнаём, что в фоне осталась старая копия
 PY = os.path.join(ROOT, "yolo-env", "Scripts", "python.exe")
 if not os.path.exists(PY):
     PY = sys.executable.replace("pythonw.exe", "python.exe")
@@ -44,7 +44,8 @@ VERSION_INFO = {
     "v5.5": "Стабильная для долгой игры: засчитывает победы и кубки, не встаёт при низком FPS",
     "v5.6": "Не бьёт ящик через стену: меняет сторону и запоминает, как выглядят стены",
     "v6.0": "Учится на своих матчах, прячется в кустах; командир видит игру, учит и нажимает сам",
-    "v6.1": "v6 с исправлениями: медленные модели, победы в паре, место 6 (самая новая)",
+    "v6.1": "v6 с исправлениями: медленные модели, победы в паре, место 6",
+    "v6.2": "Новое движение: идёт по маршруту в обход стен, не крутится; прыжок Эль Примо с упреждением (самая новая)",
 }
 BRAWLER_NAMES = {"shelly": "Шелли", "edgar": "Эдгар", "el_primo": "Эль Примо"}
 KEEP_ON_SWITCH = ("mode", "auto_menus", "max_matches", "debug_shots", "preview_w", "follow_ally", "brain", "brain_control_every")

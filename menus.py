@@ -42,7 +42,7 @@ RESULTS = os.path.join(ROOT, "results.jsonl")
 # OCR путает кириллицу с латиницей: приводим похожие буквы к одному виду
 _LOOK = str.maketrans("оаеёрсхукмтнвпгзиОАЕЁРСХУКМТНВПГЗИбБдДчЧ", "oaeepcxykmthbnr3uoaeepcxykmthbnr3u66dd44")
 # победа: «Победа», «Твоя команда лучше всех!», «Ты лучше всех!» (OCR: TBon KOMaHAa Jyywe Bcex!)
-WIN_RE = re.compile(r"n[o0][6b]e|y[y4]?[wuш]e?.{0,2}bce[xk]|k[o0]mah?.{1,5}y[y4]?[wuш]")
+WIN_RE = re.compile(r"n[o0][6b]e|d[sb6]ea[a4]|y[y4]?[wuш]e?.{0,2}bce[xk]|k[o0]mah?.{1,5}y[y4]?[wuш]")
 _DIGIT = {"g": 6, "b": 6, "6": 6, "s": 5, "z": 2, "q": 9, "i": 1, "l": 1, "|": 1, "!": 1}     # цифра, которую OCR принял за букву
 RELOAD_RE = re.compile(r"epe3a.{0,3}[pr]?y3")           # «ПЕРЕЗАГРУЗИТЬ»
 KICK_LIMIT, KICK_WINDOW = 3, 1800.0
@@ -75,7 +75,7 @@ def make_ocr():
 def parse_place(text):
     """Место из заголовка итогов («Место: 7») или 1 для «Победа»; None - не прочиталось."""
     t = "#".join(look(x) for x in ([text] if isinstance(text, str) else text))
-    m = re.search(r"t[o0][:;.,]?(10|[1-9])(?!\d)", t)
+    m = re.search(r"t[o0][:;.,]*#?(10|[1-9])(?!\d)", t)        # # - «Место:» и число прочитались отдельно
     if m:
         return int(m.group(1))
     if WIN_RE.search(t):

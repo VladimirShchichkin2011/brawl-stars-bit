@@ -5,7 +5,7 @@
   * всё пишется в experience.jsonl: ситуация -> тактика -> что стало со здоровьем -> какое место;
   * после матча «python brain.py train <боец>» считает для каждой тактики, НАСКОЛЬКО она лучше обычной
     в такой ситуации и насколько мы в этом уверены (байесовская регрессия);
-  * выбирая, бот «бросает кубик» с учётом неуверенности: неизвестное иногда пробует, плохое перестаёт,
+  * в начале матча бот «бросает кубик» с учётом неуверенности: неизвестное иногда пробует, плохое перестаёт,
     хорошее берёт всё чаще. Большой нейросети тут нужны тысячи матчей, а этому способу хватает десятков;
   * командир (LLM) - учитель: в бою подсказывает тактику (часть подсказок бот пробует), после матча
     разбирает ошибки: «вот тут надо было иначе» - это тоже уходит в обучение, но с малым весом:
@@ -34,7 +34,8 @@ REPORT_PATH = os.path.join(ROOT, "brain_report.json")
 
 ACTIONS = ["auto", "aggressive", "defensive", "farm", "hide"]
 NAMES = {"auto": "обычный", "aggressive": "давить", "defensive": "осторожно", "farm": "ящики", "hide": "спрятаться в кустах"}
-DECIDE = 3.0                # раз в столько секунд выбираем тактику
+DECIDE = 3.0                # раз в столько секунд оцениваем положение
+HOLD = 8.0                  # тактику держим не меньше (если здоровье резко не упало)
 GAMMA = 0.8                 # решение отвечает в основном за ближайшие ~15 с, а не за весь матч
 MIN_EPISODES = 8            # меньше матчей - мозг ещё не решает, только записывает
 CONTROL_EVERY = 4
@@ -170,6 +171,10 @@ class Brain:
         self.ep = {"id": int(now), "start": now, "end": now, "brawler": self.brawler, "base": self.base,
                    "arm": "control" if control else "learn", "trained": bool(self.nets), "steps": []}
         self.hides = 0
+        # «кубик» бросаем один раз на матч, а не каждые 3 с: в похожей ситуации решение то же самое,
+        # и бот не мечется между тактиками. Неизвестное по-прежнему пробуем - но целый матч подряд
+        self.dice = {a: m + L @ np.random.standard_normal(L.shape[1]) for a, (m, L) in self.nets.items()}
+        self.held = None                                 # (тактика, источник, до какого времени, здоровье тогда)
         self.log("МОЗГ: " + ("контрольный матч - играю без мозга, для сравнения" if control else
                              "играю и учусь" + ("" if self.nets else " (пока собираю опыт)")))
 
@@ -183,18 +188,24 @@ class Brain:
         f = features(situation)
         a, src = self.base, "base"
         ok = [x for x in ACTIONS if x != "hide" or (self.hides < MAX_HIDE and situation.get("bushes"))]
-        if self.ep and self.ep["arm"] == "learn":
+        hp = f[0]
+        if self.held and self.held[0] in ok and now < self.held[2] and hp > self.held[3] - 0.25:
+            a, src = self.held[0], self.held[1]          # только что решили - доводим до конца
+        elif self.ep and self.ep["arm"] == "learn":
             if advice in ok and random.random() < 0.20:
                 a, src = advice, "teacher"               # пробуем совет учителя
             elif self.nets:
                 best = 0.0
                 for x, (q, u) in self.values(f).items():
                     if x in ok and x != self.base:
-                        v = random.gauss(q, u) - self.margin
+                        v = float(phi(f) @ self.dice[x]) - self.margin
+                        if self.held and x == self.held[0]:
+                            v += 0.03                    # при равных - остаёмся на прежней
                         if v > best:
                             a, src, best = x, ("brain" if q - self.margin > 0 else "explore"), v
             elif random.random() < self.explore:
                 a, src = random.choice(ok), "explore"      # опыта ещё нет - пробуем разное
+            self.held = (a, src, now + HOLD, hp)
         if a == "hide" and a not in ok:
             a, src = self.base, "base"
         self.hides = self.hides + 1 if a == "hide" else 0
