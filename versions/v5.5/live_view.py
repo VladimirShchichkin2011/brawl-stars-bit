@@ -19,8 +19,8 @@ import mss
 import numpy as np
 from ultralytics import YOLO
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
-MODEL = os.path.join(ROOT, "models", "bs_v1.pt")
+ROOT = os.environ.get("BS_ROOT") or os.path.dirname(os.path.abspath(__file__))  # общая папка бота (задаёт приложение)
+MODEL = os.environ.get("BS_MODEL") or os.path.join(ROOT, "models", "bs_v1.pt")  # модель YOLO (выбирается в приложении)
 HUD_TOP = 0.13      # верхние 13% экрана - панель интерфейса, там не бойцы
 CONF = 0.40
 PREVIEW_W = 800
