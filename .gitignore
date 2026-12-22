@@ -24,3 +24,11 @@ app_*_out.txt
 app_error.txt
 .app_profile/
 config_history/
+experience.jsonl
+lessons.jsonl
+brain_*.json
+advice.json
+scene.json
+hands_*.json*
+commander_alive.json
+commander_state.json

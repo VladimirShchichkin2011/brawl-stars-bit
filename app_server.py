@@ -40,10 +40,11 @@ VERSION_INFO = {
     "v5.3": "С друзьями сам жмёт «ГОТОВО» (F), не жмёт лишнего в лобби, в бою защищает союзника",
     "v5.4": "Враг рядом при мало здоровья - дерётся, а не бежит; видит врага вплотную",
     "v5.5": "Стабильная для долгой игры: засчитывает победы и кубки, не встаёт при низком FPS",
-    "v5.6": "Не бьёт ящик через стену: меняет сторону и запоминает, как выглядят стены (самая новая)",
+    "v5.6": "Не бьёт ящик через стену: меняет сторону и запоминает, как выглядят стены",
+    "v6.0": "Учится на своих матчах, прячется в кустах; командир видит игру, учит и нажимает сам (самая новая)",
 }
 BRAWLER_NAMES = {"shelly": "Шелли", "edgar": "Эдгар", "el_primo": "Эль Примо"}
-KEEP_ON_SWITCH = ("mode", "auto_menus", "max_matches", "debug_shots", "preview_w", "follow_ally")
+KEEP_ON_SWITCH = ("mode", "auto_menus", "max_matches", "debug_shots", "preview_w", "follow_ally", "brain", "brain_control_every")
 MODES = ["auto", "aggressive", "defensive", "farm"]
 BOUNDS = {
     "chase_factor": (0.4, 1.2), "retreat_factor": (0.0, 0.8), "fire_every": (0.2, 1.0),
@@ -177,7 +178,10 @@ CHAT_SYSTEM = """Ты - командир бота для Brawl Stars (одино
 {"mode": "auto|aggressive|defensive|farm", "params": {"имя": число}} - только то, что меняешь.
 Менять можно только эти параметры (в этих пределах): BOUNDS
 Режимы: aggressive - давить, defensive - держать дистанцию и раньше уходить, farm - ломать ящики, auto - обычный.
-Если менять ничего не нужно - JSON не пиши."""
+Если менять ничего не нужно - JSON не пиши.
+У тебя есть РУКИ: ты можешь нажимать в игре (в меню, не в бою). Если владелец просит что-то сделать в игре
+(зайти в почту, забрать награду, выбрать бойца, посмотреть задания), добавь в конце строку JSON
+{"do": "что сделать, одной фразой"}. Покупки, магазин, гемы и улучшения руками делать нельзя - скажи об этом."""
 
 
 def clamp(params):
@@ -189,6 +193,35 @@ def clamp(params):
     return out
 
 
+def brief_learning():
+    r = jload(os.path.join(ROOT, "brain_report.json"), {})
+    return {k: r.get(k) for k in ("episodes", "learn", "control", "note")} | {
+        "table": [f"{x['name']}: {x['action']}" for x in r.get("table", []) if x.get("learned")],
+        "last_lessons": [l.get("lesson") for l in jlines(os.path.join(ROOT, "lessons.jsonl"))[-3:]]}
+
+
+def learning():
+    """Всё для вкладки «Обучение»."""
+    mem = jload(os.path.join(ROOT, "hands_memory.json"), [])
+    cst = jload(os.path.join(ROOT, "commander_state.json"), {})
+    cfg = jload(CFG, {})
+    return {"report": jload(os.path.join(ROOT, "brain_report.json"), {}),
+            "on": cfg.get("brain", True), "every": cfg.get("brain_control_every", 4),
+            "lessons": jlines(os.path.join(ROOT, "lessons.jsonl"))[-12:][::-1],
+            "hands": [h for h in jlines(os.path.join(ROOT, "hands_log.jsonl"))[-14:]][::-1],
+            "memory": [{"text": m.get("text"), "ok": m.get("ok"), "fail": m.get("fail"), "t": m.get("t")} for m in mem][::-1][:30],
+            "commander": cst if CMD.running() else {}}
+
+
+def look_test(ver, model):
+    """Видит ли модель картинки: командир показывает ей два числа и просит прочитать."""
+    script = os.path.join(ROOT, "versions", os.path.basename(ver or "v6.0"), "commander.py")
+    r = subprocess.run([PY, script, "--look", model], cwd=ROOT, env=dict(os.environ, BS_ROOT=ROOT, PYTHONIOENCODING="utf-8"),
+                       capture_output=True, timeout=120, creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0)
+    lines = r.stdout.decode("utf-8", "replace").strip().splitlines()
+    return json.loads(lines[-1]) if lines else {"sees": False, "why": r.stderr.decode("utf-8", "replace")[-200:]}
+
+
 def chat(history, message):
     cfg = jload(CFG, {})
     status = jload(os.path.join(ROOT, "status.json"), {})
@@ -198,7 +231,8 @@ def chat(history, message):
            f"Текущие параметры: {json.dumps({k: cfg.get(k) for k in BOUNDS}, ensure_ascii=False)}\n"
            f"Сейчас: {json.dumps(status, ensure_ascii=False)}\n"
            f"Места в последних матчах: {[r.get('place') for r in results]}\n"
-           f"Последние матчи: {json.dumps(matches, ensure_ascii=False)}")
+           f"Последние матчи: {json.dumps(matches, ensure_ascii=False)}\n"
+           f"Обучение: {json.dumps(brief_learning(), ensure_ascii=False)}")
     msgs = [{"role": "system", "content": CHAT_SYSTEM.replace("BOUNDS", json.dumps(BOUNDS)) + "\n\nДанные:\n" + ctx}]
     for h in history[-10:]:
         if h.get("role") in ("user", "assistant") and isinstance(h.get("content"), str):
@@ -215,10 +249,16 @@ def chat(history, message):
             changes = clamp(j.get("params"))
             if j.get("mode") in MODES and j.get("mode") != cfg.get("mode"):
                 changes["mode"] = j["mode"]
+            if isinstance(j.get("do"), str) and j["do"].strip():
+                if CMD.running():
+                    jsave(os.path.join(ROOT, "hands_task.json"), {"t": time.time(), "goal": j["do"].strip()[:300]})
+                    applied = {"руки": j["do"].strip()[:120]}
+                else:
+                    reply = reply.replace(m.group(0), "").strip() + "\n(Чтобы я мог нажимать в игре, запусти командира.)"
             if changes:
                 cfg.update(changes)
                 save_config(cfg, f"чат с командиром: {changes}")
-                applied = changes
+                applied = dict(applied, **changes)
             reply = reply.replace(m.group(0), "").strip()
         except Exception:
             pass
@@ -269,13 +309,14 @@ def state():
         "commander": {"running": CMD.running(), "since": CMD.started},
         "status": jload(os.path.join(ROOT, "status.json"), {}),
         "status_age": time.time() - os.path.getmtime(os.path.join(ROOT, "status.json")) if os.path.exists(os.path.join(ROOT, "status.json")) else None,
-        "config": {k: cfg.get(k) for k in ("brawler", "mode", "max_matches", "hp_retreat", "attack_range", "follow_ally")},
+        "config": {k: cfg.get(k) for k in ("brawler", "mode", "max_matches", "hp_retreat", "attack_range", "follow_ally", "brain")},
         "versions": [{"id": v, "info": VERSION_INFO.get(v, "")} for v in vers],
         "yolo_models": sorted(os.path.basename(p) for p in glob.glob(os.path.join(ROOT, "models", "*.pt"))),
         "brawlers": [{"id": os.path.splitext(os.path.basename(p))[0],
                       "name": BRAWLER_NAMES.get(os.path.splitext(os.path.basename(p))[0], os.path.splitext(os.path.basename(p))[0])}
                      for p in sorted(glob.glob(os.path.join(ROOT, "presets", "*.json")))],
-        "cmd": {"base_url": base, "model": model, "key_set": bool(key)},
+        "cmd": {"base_url": base, "model": model, "key_set": bool(key),
+                "vision_model": jload(CMD_CFG, {}).get("vision_model", "")},
     }
 
 
@@ -317,6 +358,8 @@ class H(BaseHTTPRequestHandler):
         try:
             if path == "/api/state":
                 return self._send(200, state())
+            if path == "/api/learning":
+                return self._send(200, learning())
             if path == "/api/stats":
                 return self._send(200, stats())
             if path == "/api/logs":
@@ -353,7 +396,9 @@ class H(BaseHTTPRequestHandler):
                 ok, msg = BOT.stop(graceful_key=0x78)
                 return self._send(200, {"ok": ok, "msg": msg})
             if path == "/api/commander/start":
-                ok, msg = CMD.start([os.path.join(ROOT, "commander.py")])
+                # у v6 свой командир (учитель), у старых версий - прежний
+                own = os.path.join(ROOT, "versions", os.path.basename(req.get("version") or ""), "commander.py")
+                ok, msg = CMD.start([own if req.get("version") and os.path.exists(own) else os.path.join(ROOT, "commander.py")])
                 return self._send(200, {"ok": ok, "msg": msg})
             if path == "/api/commander/stop":
                 ok, msg = CMD.stop()
@@ -367,6 +412,8 @@ class H(BaseHTTPRequestHandler):
                     cfg["max_matches"] = max(0, int(req["max_matches"]))
                 if "follow_ally" in req:
                     cfg["follow_ally"] = bool(req["follow_ally"])
+                if "brain" in req:
+                    cfg["brain"] = bool(req["brain"])
                 if req.get("mode") in MODES:
                     cfg["mode"] = req["mode"]
                 jsave(CFG, cfg)
@@ -379,11 +426,15 @@ class H(BaseHTTPRequestHandler):
                     c["base_url"] = m.group(1) if m else u
                 if req.get("model"):
                     c["model"] = req["model"].strip()
+                if "vision_model" in req:
+                    c["vision_model"] = str(req["vision_model"] or "").strip()
                 jsave(CMD_CFG, c)
                 if req.get("api_key"):
                     with open(KEY, "w", encoding="utf-8") as f:
                         f.write(req["api_key"].strip())
                 return self._send(200, {"ok": True})
+            if path == "/api/commander/look":
+                return self._send(200, look_test(req.get("version"), str(req.get("model") or "")))
             if path == "/api/chat":
                 reply, applied = chat(req.get("history") or [], req.get("message", ""))
                 return self._send(200, {"reply": reply, "applied": applied})

@@ -29,6 +29,7 @@ class ObstacleMap:
         self.sure = np.zeros((0, 3), np.float32)     # цвета, по которым ходили (точно пол)
         self.walls = []           # [цвет, голоса] - цвета преград, которые нас остановили
         self.lab = self.ok = None # последняя картинка (для blame)
+        self.bush = None          # маска кустов
         self.walk = None          # маска проходимости на картинке SW
         self.s = 1.0
         self.prev_ang = None
@@ -162,7 +163,10 @@ class ObstacleMap:
             dw = np.min(np.linalg.norm(lab[:, :, None, :] - np.array(bad, np.float32)[None, None], axis=3), axis=2)
             walk &= ~((dw < 14) & (dw < d))
         hsv = cv2.cvtColor(sm, cv2.COLOR_BGR2HSV)
-        walk |= cv2.inRange(hsv, (35, 90, 40), (85, 255, 170)) > 0          # кусты
+        bush = cv2.inRange(hsv, (35, 90, 40), (85, 255, 170))                # кусты
+        self.bush = cv2.morphologyEx(bush, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8)) > 0
+        self.bush[:int(H * hud_top)] = False
+        walk |= bush > 0
         if gas is not None and gas.shape == walk.shape:
             walk |= cv2.dilate(gas, np.ones((5, 5), np.uint8)) > 0           # в газе стен не видно - не выдумываем
         walk[: int(H * hud_top)] = True                                      # интерфейс сверху
@@ -183,6 +187,63 @@ class ObstacleMap:
             return None
         self.walk = walk
         return walk
+
+    # ---------- кусты и карта для командира ----------
+    def in_bush(self, p):
+        """Стоим в кустах? (вокруг ног много зелени)"""
+        if self.bush is None:
+            return False
+        H, W = self.bush.shape
+        x, y, r = int(p[0] * self.s), int(p[1] * self.s), int(0.022 * W)
+        a = self.bush[max(0, y - r):y + r, max(0, x - r):x + r]
+        return a.size > 0 and float(a.mean()) > 0.45
+
+    def nearest_bush(self, p, bad):
+        """Ближайшее место, где можно спрятаться (экранные координаты) или None. bad(x, y) - туда нельзя (газ)."""
+        if self.bush is None:
+            return None
+        H, W = self.bush.shape
+        n = max(3, int(0.045 * W))                       # куст должен быть не меньше бойца
+        full = cv2.boxFilter(self.bush.astype(np.float32), -1, (n, n)) > 0.8
+        full[int(H * 0.72):, :int(W * 0.18)] = False       # джойстик и кнопки - не кусты
+        full[int(H * 0.62):, int(W * 0.68):] = False
+        ys, xs = np.nonzero(full[::3, ::3])
+        if not len(xs):
+            return None
+        xs, ys = xs * 3 / self.s, ys * 3 / self.s
+        d = np.hypot(xs - p[0], ys - p[1])
+        for i in np.argsort(d)[:60:6]:
+            if d[i] / self.w < 0.35 and not bad(xs[i], ys[i]):
+                return float(xs[i]), float(ys[i])
+        return None
+
+    def ascii(self, gas, things, cols=32):
+        """Карта боя буквами: . пол, # стена, " кусты, ~ газ, M мы, E враг, A союзник, B ящик."""
+        if self.bush is None:
+            return []
+        H, W = self.bush.shape
+        c = W / cols
+        rows = int(H / c)
+        out = []
+        for r in range(rows):
+            line = ""
+            for q in range(cols):
+                y1, y2, x1, x2 = int(r * c), int((r + 1) * c), int(q * c), int((q + 1) * c)
+                if gas is not None and gas.shape == self.bush.shape and (gas[y1:y2, x1:x2] > 0).mean() > 0.3:
+                    ch = "~"
+                elif self.bush[y1:y2, x1:x2].mean() > 0.5:
+                    ch = '"'
+                elif self.walk is not None and self.walk[y1:y2, x1:x2].mean() < 0.5:
+                    ch = "#"
+                else:
+                    ch = "."
+                line += ch
+            out.append(list(line))
+        for ch, x, y in things:
+            r, q = int(y * self.s / c), int(x * self.s / c)
+            if 0 <= r < rows and 0 <= q < cols:
+                out[r][q] = ch
+        return ["".join(l) for l in out]
 
     # ---------- запросы ----------
     def _is_wall(self, x, y):

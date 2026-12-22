@@ -1,4 +1,4 @@
-"""Brawl Stars bot v5.6 (Эль Примо / Шелли, правила + настройки из config.json).
+"""Brawl Stars bot v6.0 (Эль Примо / Шелли, правила + настройки из config.json).
 
 Видит игру через YOLO (models/bs_v1.pt) + цветовую маску ядовитого газа.
 Жмёт клавиши BlueStacks: WASD, Space - атака, E - супер, F - гаджет, Q - гиперзаряд.
@@ -10,6 +10,9 @@
   * все числа - в config.json, файл перечитывается на лету (его будет править LLM-тактик);
   * status.json (раз в секунду) и matches.jsonl (итог каждого матча) - данные для тактика.
 
+v6.0: бот учится. (1) Мозг (brain.py): раз в 3 с выбирает тактику по опыту своих матчей; командир - учитель;
+(2) новая тактика hide - спрятаться в кустах и переждать; (3) карта боя буквами для командира (scene.json);
+(4) незнакомые экраны: командир нажимает сам (hands.py), бот запоминает и дальше справляется без него.
 v5.6: стены. (1) Ящик бьём, а его здоровье не падает box_patience секунд - значит, бьём в стену:
 перестаём стрелять, обходим ящик и пробуем с другой стороны; 4 стороны не помогли - на 20 с бросаем;
 (2) выстрелы не прошли или упёрлись - запоминаем цвет стены на весь матч (obstacles.py: blame).
@@ -69,6 +72,8 @@ import math
 import os
 import random
 import re
+import subprocess
+import sys
 import threading
 import time
 
@@ -78,6 +83,7 @@ import numpy as np
 from ultralytics import YOLO
 
 from live_view import find_bluestacks, client_rect
+import brain
 from menus import MenuNavigator, make_ocr
 from obstacles import ObstacleMap
 
@@ -142,6 +148,8 @@ DEFAULT_CFG = {
     "stuck_window": 1.0,
     "stuck_min_move": 0.012,
     "self_enemy_dist": 0.035,
+    "brain": True,               # учиться на своих матчах и выбирать тактику по опыту
+    "brain_control_every": 4,    # каждый такой матч - без мозга, для честного сравнения (0 - никогда)
     "box_patience": 3.0,         # бьём ящик столько секунд, а здоровье не падает -> между нами стена
     "preview_w": 640,
     "preview_fps": 8,            # как часто обновлять окно с картинкой (на игру бота не влияет)
@@ -152,6 +160,7 @@ MODE_MULT = {
     "aggressive": {"chase_factor": 0.8, "retreat_factor": 0.5},
     "defensive": {"chase_factor": 1.2, "retreat_factor": 1.6},
     "farm": {},
+    "hide": {"chase_factor": 1.2, "retreat_factor": 1.2},
     "auto": {},
 }
 
@@ -159,6 +168,8 @@ MODE_MULT = {
 class Config:
     def __init__(self):
         self.mtime = 0
+        self.raw = dict(DEFAULT_CFG)     # как в файле, без множителей режима
+        self.override = None             # режим, который выбрал мозг (None - режим из файла)
         self.data = dict(DEFAULT_CFG)
         if not os.path.exists(CFG_PATH):
             with open(CFG_PATH, "w", encoding="utf-8") as f:
@@ -174,14 +185,22 @@ class Config:
                 new = json.load(f)
             d = dict(DEFAULT_CFG)
             d.update({k: v for k, v in new.items() if k in DEFAULT_CFG})
-            for k, mul in MODE_MULT.get(d["mode"], {}).items():
-                d[k] = d[k] * mul
-            self.data, self.mtime = d, m
+            self.raw, self.mtime = d, m
+            self.use(self.override)
             return True
         except Exception as e:       # битый JSON от тактика не должен ронять бота
             log(f"config.json не прочитан ({e}), оставляю прежние настройки")
             self.mtime = os.path.getmtime(CFG_PATH) if os.path.exists(CFG_PATH) else 0
             return False
+
+    def use(self, mode):
+        """Включить режим (None - вернуться к режиму из файла)."""
+        self.override = mode
+        d = dict(self.raw)
+        d["mode"] = mode or d["mode"]
+        for k, mul in MODE_MULT.get(d["mode"], {}).items():
+            d[k] = d[k] * mul
+        self.data = d
 
     def __getitem__(self, k):
         return self.data[k]
@@ -882,6 +901,10 @@ def main():
     last_act = time.time()   # когда последний раз что-то делали (двигались / жали кнопки)
     prev_enemies, prev_boxes = [], []
     match = None             # статистика текущего матча
+    mind = None              # brain.Brain - выбирает тактику по опыту
+    think_t = 0.0            # когда думали последний раз
+    bush_goal = None         # куда бежим прятаться
+    advice = {}              # подсказка командира (advice.json)
     frames, t_fps, fps = 0, time.time(), 0.0
 
     if nav:
@@ -1210,6 +1233,13 @@ def main():
                      "taps0": dict(keys.taps), "mode": cfg["mode"], "max_enemies": 0}
             om.reset()                       # новая карта: пол и ящики учим заново
             guard, trail = BoxGuard(), []
+            bush_goal, think_t, advice = None, 0.0, {}
+            cfg.use(None)
+            mind = None
+            if cfg["brain"]:
+                base = cfg["mode"] if cfg["mode"] in brain.ACTIONS else "auto"
+                mind = brain.Brain(cfg["brawler"], base, control_every=cfg["brain_control_every"], log=log)
+                mind.begin(now)
             log(f"--- матч начался --- (боец в настройках: {cfg['brawler']}; другой боец - запусти brawler.bat)")
             if cfg["debug_shots"] == "last_match":
                 clean_debug()                    # храним снимки только последнего матча
@@ -1224,6 +1254,17 @@ def main():
                 f.write(json.dumps(res, ensure_ascii=False) + "\n")
             log(f"--- матч закончился: {res}")
             matches_done += 1
+            if mind:
+                ep = mind.end(battle_lost_since, {"duration": res["duration"], "hp_min": res["hp_min"]})
+                cfg.use(None)
+                if ep:                          # учимся в отдельном процессе, чтобы не тормозить игру
+                    try:
+                        subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "brain.py"),
+                                          "train", cfg["brawler"]], env=dict(os.environ, BS_ROOT=ROOT),
+                                         creationflags=0x08000000 | 0x00004000 if os.name == "nt" else 0)
+                    except OSError as e:
+                        log(f"МОЗГ: обучение не запустилось ({e})")
+                mind = None
             match = None
 
         # точки на карте сдвигаются вместе с картой
@@ -1250,11 +1291,61 @@ def main():
 
             def ally_d(d):
                 return math.hypot(center(d)[0] - ally_goal[0], center(d)[1] - ally_goal[1]) / w
+            # --- мозг: раз в 3 с выбираем тактику по ситуации и опыту ---
+            if match and now - think_t > brain.DECIDE and hp is not None:
+                think_t = now
+                ne_ = min(enemies_ok, key=dist_) if enemies_ok else None
+                old_ = [v for t_, v in hp_hist if 1.5 < now - t_ < 4.0]
+                sit = {"hp": hp, "enemy_d": dist_(ne_) if ne_ else None, "enemy_hp": enemy_hp(ne_) if ne_ else None,
+                       "enemies": len(enemies_ok), "gas": gas_min if gas_min < 9 else None,
+                       "box_d": min(map(dist_, boxes_ok)) if boxes_ok else None, "ally": ally_goal is not None,
+                       "time": now - match["start"], "hurt": max(0.0, float(np.median(old_)) - hp) if old_ else 0.0,
+                       "bush": om.in_bush(feet), "bushes": om.nearest_bush(feet, in_gas) is not None or om.in_bush(feet)}
+                advice = brain.jload(os.path.join(ROOT, "advice.json"), {})
+                fresh = now - advice.get("t", 0) < 7
+                if mind:
+                    a_ = mind.act(sit, now, advice.get("mode") if fresh else None)
+                    if a_ != cfg["mode"]:
+                        cfg.use(a_)
+                        log(f"ТАКТИКА: {brain.NAMES[a_]} ({ {'brain': 'по опыту', 'teacher': 'совет командира', 'explore': 'проба', 'base': 'обычная'}[mind.why] })")
+                try:                             # что видим - командиру
+                    things = [("B", *center(d)) for d in boxes] + [("A", *center(d)) for d in allies] + \
+                             [("E", *center(d)) for d in enemies] + [("M", *feet)]
+                    brain.jsave(os.path.join(ROOT, "scene.json"),
+                                {"t": now, "match": int(match["start"]), "map": om.ascii(gmask, things), "see": {
+                                    k_: round(v_, 2) if isinstance(v_, float) else v_ for k_, v_ in sit.items()},
+                                 "tactic": cfg["mode"]})
+                except OSError:
+                    pass
+            R = cfg["attack_range"]
             enemies_t = enemies_ok
+            # --- прячемся: в куст и ждём; дерёмся только с тем, кто подошёл вплотную ---
+            hiding = False
+            if cfg["mode"] == "hide" and not retreating:
+                close_ = [d for d in enemies_ok if dist_(d) < 0.14]
+                in_b = om.in_bush(feet)
+                if bush_goal:
+                    bush_goal[0] += cdx; bush_goal[1] += cdy
+                if not in_b and (bush_goal is None or now > bush_goal[2] or in_gas(bush_goal[0], bush_goal[1])):
+                    nb = om.nearest_bush(feet, in_gas)
+                    bush_goal = [nb[0], nb[1], now + 5.0] if nb else None
+                if not close_ and (in_b or bush_goal):
+                    hiding = True
+                enemies_t = close_ or enemies_ok
+            else:
+                bush_goal = None
             if ally_goal is not None:
                 # в команде: деремся рядом с собой или рядом с союзником, за далёкими не убегаем
                 enemies_t = [d for d in enemies_ok if dist_(d) < 0.30 or ally_d(d) < 0.25]
-            if enemies_t and cfg["mode"] != "farm" or (enemies_t and not boxes_ok):
+            if hiding:
+                if in_b:
+                    state, idle_ok = "прячусь", True
+                    # раз в 5 с чуть шевелимся: за полную неподвижность игра выкидывает
+                    move = wander_dir if now % 5 < 0.35 else (0.0, 0.0)
+                else:
+                    state, move = "бегу в кусты", (bush_goal[0] - feet[0], bush_goal[1] - feet[1])
+                    target = (bush_goal[0], bush_goal[1])
+            elif enemies_t and cfg["mode"] != "farm" or (enemies_t and not boxes_ok):
                 if ally_goal is not None:
                     # приоритет: тот, кто бьёт союзника (рядом с ним), потом раненый, потом ближний
                     tgt = min(enemies_t, key=lambda d: dist_(d) / R
@@ -1377,6 +1468,11 @@ def main():
                     wander_dir = (math.cos(a), math.sin(a))
                     last["wander"] = now
                 state, move = "wander", wander_dir
+                go = advice.get("go") if mind and mind.ep and mind.ep["arm"] == "learn" and now - advice.get("t", 0) < 6 else None
+                if go:                          # командир подсказал, в какую сторону идти
+                    gv = (go[0] * w - mx, go[1] * h - my)
+                    if math.hypot(*gv) / w > 0.08 and not in_gas(go[0] * w, go[1] * h):
+                        state, move = "иду, куда сказал командир", gv
 
             # --- ящик пропал рядом с нами = сломан -> идём за кубком ---
             if box_track and not state.startswith("box") and now - box_track[2] > 0.4:

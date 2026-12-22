@@ -88,6 +88,7 @@
 <nav>
   <a data-tab="bot" class="active">Бот</a>
   <a data-tab="cmd">Командир</a>
+  <a data-tab="learn">Обучение</a>
   <a data-tab="stats">Статистика</a>
 </nav>
 <main>
@@ -146,13 +147,23 @@
           <label>Модель</label>
           <div class="row"><select id="llm"></select><button class="ghost" onclick="loadModels()" title="обновить список">⟳</button></div>
           <div id="llmHint" class="hint"></div>
+          <label>Модель-глаза (если основная не видит картинки)</label>
+          <select id="vlm"></select>
+          <div class="row" style="margin-top:8px"><button class="ghost" style="flex:1" onclick="lookAll()">Найти модель, которая видит</button></div>
+          <div id="lookHint" class="hint">Командир играет и без картинок: бот передаёт ему карту боя и надписи с экрана.</div>
           <label>API-ключ (хранится только у тебя в api_key.txt)</label>
           <input id="apiKey" type="password" placeholder="оставь пустым, чтобы не менять">
           <div class="row" style="margin-top:12px"><button class="ghost" style="flex:1" onclick="saveCmd()">Сохранить</button></div>
         </div>
         <div class="card">
           <h3>Командир в бою</h3>
-          <div class="hint">Раз в 5 секунд выбирает режим, после матчей подстраивает настройки, откатывает неудачные изменения.</div>
+          <div class="hint">С ботом v6: советует тактику, разбирает каждый матч, учит бота и сам нажимает, если тот застрял в меню. С ботом v5: только меняет режим и настройки.</div>
+          <div class="kv" style="margin-top:10px">
+            <div>Сейчас</div><div id="cDo">—</div>
+            <div>Видит экран</div><div id="cSee">—</div>
+            <div>Совет</div><div id="cAdv">—</div>
+            <div>Руки</div><div id="cHand">—</div>
+          </div>
           <div class="row" style="margin-top:12px"><button id="btnCmd" class="green" style="flex:1" onclick="toggleCmd()">▶ Запустить командира</button></div>
           <label>Режим вручную</label>
           <select id="mode" onchange="setMode()"><option value="auto">auto — обычный</option><option value="aggressive">aggressive — давить</option><option value="defensive">defensive — осторожно</option><option value="farm">farm — ящики</option></select>
@@ -161,7 +172,7 @@
       <div class="stack">
         <div class="card chat">
           <h3>Чат с командиром</h3>
-          <div id="msgs" class="msgs"><div class="msg sys">Спроси, как идут дела, или попроси изменить поведение: «играй агрессивнее», «убегай раньше».</div></div>
+          <div id="msgs" class="msgs"><div class="msg sys">Спроси, как идут дела, попроси изменить поведение («играй агрессивнее») или что-то сделать в игре («зайди в почту и забери награду»).</div></div>
           <div class="row" style="margin-top:10px">
             <input id="chatIn" type="text" placeholder="Написать командиру..." onkeydown="if(event.key==='Enter')sendChat()">
             <button onclick="sendChat()">Отправить</button>
@@ -169,6 +180,26 @@
         </div>
         <div class="card"><h3>Журнал командира</h3><div id="cmdLog" class="log" style="height:180px"></div></div>
       </div>
+    </div>
+  </section>
+
+  <!-- ===== ОБУЧЕНИЕ ===== -->
+  <section id="learn" class="tab">
+    <div class="row" style="margin-bottom:12px;flex-wrap:wrap">
+      <label style="display:flex;align-items:center;gap:8px;margin:0;cursor:pointer"><input id="brainOn" type="checkbox" style="width:auto" onchange="setBrain()"> Бот учится на своих матчах</label>
+      <div id="lNote" class="hint" style="margin:0"></div>
+    </div>
+    <div class="big">
+      <div class="card"><b id="lN">0</b><span>матчей опыта</span></div>
+      <div class="card"><b id="lL" style="color:var(--green)">—</b><span id="lLs">среднее место с опытом</span></div>
+      <div class="card"><b id="lC">—</b><span id="lCs">среднее место без него</span></div>
+      <div class="card"><b id="lT">0</b><span>уроков командира</span></div>
+    </div>
+    <div class="grid" style="grid-template-columns: 1fr 1fr; margin-top:16px">
+      <div class="card"><h3>Чему научился</h3><table id="lTab"></table><div class="hint">Каждый 4-й матч бот играет без опыта. Так видно, помогает ли обучение.</div></div>
+      <div class="card"><h3>Места по матчам</h3><svg id="lChart" width="100%" height="230" viewBox="0 0 520 230"></svg><div class="hint"><span style="color:var(--green)">●</span> с опытом &nbsp; <span style="color:var(--muted)">●</span> без него. Чем выше, тем лучше.</div></div>
+      <div class="card"><h3>Разборы командира</h3><div style="max-height:240px;overflow:auto"><table id="lLes"></table></div></div>
+      <div class="card"><h3>Что командир нажимал</h3><div style="max-height:240px;overflow:auto"><table id="lHands"></table></div><div id="lMem" class="hint"></div></div>
     </div>
   </section>
 
@@ -206,6 +237,7 @@ document.querySelectorAll("nav a").forEach(a => a.onclick = () => {
   document.querySelectorAll("nav a").forEach(x => x.classList.toggle("active", x === a));
   document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.id === a.dataset.tab));
   if (a.dataset.tab === "stats") loadStats();
+  if (a.dataset.tab === "learn" || a.dataset.tab === "cmd") loadLearn();
 });
 function toast(t) { const e = document.getElementById("toast"); e.textContent = t; e.style.display = "block"; clearTimeout(e._t); e._t = setTimeout(() => e.style.display = "none", 2600); }
 function esc(s) { return String(s ?? "").replace(/[&<>]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;"}[c])); }
@@ -258,12 +290,12 @@ async function toggleBot() {
   toast("Бот " + (r.msg || r.error || "")); setTimeout(refresh, 400);
 }
 async function toggleCmd() {
-  const r = S.commander.running ? await api("/api/commander/stop", {}) : await api("/api/commander/start", {});
+  const r = S.commander.running ? await api("/api/commander/stop", {}) : await api("/api/commander/start", {version: version.value});
   toast("Командир " + (r.msg || r.error || "")); setTimeout(refresh, 400);
 }
 async function startAll() {
   if (!S.bot.running) await api("/api/bot/start", {version: version.value, yolo: yolo.value});
-  if (!S.commander.running) await api("/api/commander/start", {});
+  if (!S.commander.running) await api("/api/commander/start", {version: version.value});
   toast("Бот и командир запущены"); setTimeout(refresh, 400);
 }
 async function stopAll() {
@@ -280,11 +312,48 @@ async function loadModels(silent) {
   const cur = S.cmd.model;
   llm.innerHTML = r.models.map(m => `<option value="${esc(m.id)}">${esc(m.name)}${m.name !== m.id ? " (" + esc(m.id) + ")" : ""}</option>`).join("");
   if (r.models.some(m => m.id === cur)) llm.value = cur;
+  const vc = S.cmd.vision_model || "";
+  vlm.innerHTML = `<option value="">та же, что основная</option>` + r.models.map(m => `<option value="${esc(m.id)}">${esc(m.name)}</option>`).join("");
+  if (r.models.some(m => m.id === vc)) vlm.value = vc;
+  MODELS = r.models;
   llmHint.textContent = `Доступно моделей: ${r.models.length}. ` + (S.cmd.key_set ? "Ключ сохранён." : "Ключа нет.");
 }
 async function saveCmd() {
-  const r = await api("/api/commander/settings", {base_url: baseUrl.value, model: llm.value, api_key: apiKey.value});
+  const r = await api("/api/commander/settings", {base_url: baseUrl.value, model: llm.value, vision_model: vlm.value, api_key: apiKey.value});
   apiKey.value = ""; toast(r.ok ? "Сохранено. Перезапусти командира, если он работал." : r.error); refresh(); loadModels(true);
+}
+let MODELS = [];
+async function lookAll() {
+  // проверяем по одной: сервер загружает каждую модель, это может занять минуты
+  for (const m of MODELS) {
+    lookHint.textContent = `Проверяю ${m.name}...`;
+    const r = await api("/api/commander/look", {model: m.id, version: version.value});
+    if (r.sees) { vlm.value = m.id; await api("/api/commander/settings", {vision_model: m.id});
+      lookHint.textContent = `${m.name} видит картинки. Выбрал её. Перезапусти командира, если он работал.`; return; }
+  }
+  lookHint.textContent = MODELS.length ? "Ни одна модель на сервере картинки не видит. Командир будет смотреть через карту боя и надписи." : "Сначала сохрани адрес и ключ, чтобы получить список моделей.";
+}
+async function setBrain() { await api("/api/config", {brain: brainOn.checked}); toast(brainOn.checked ? "Бот учится" : "Обучение выключено"); }
+async function loadLearn() {
+  const d = await api("/api/learning"), r = d.report || {}, c = d.commander || {};
+  brainOn.checked = d.on;
+  cDo.textContent = c.error ? "ошибка: " + c.error : (c.doing || "—"); cSee.textContent = c.model ? (c.sees ? "да, " + c.model : "нет, смотрит через карту боя") : "—";
+  cAdv.textContent = c.advice || "—"; cHand.textContent = c.hands || "—";
+  lN.textContent = r.episodes || 0; lT.textContent = r.lessons || 0;
+  const [nl, al] = r.learn || [0, null], [nc, ac] = r.control || [0, null];
+  lL.textContent = al ?? "—"; lLs.textContent = `среднее место с опытом (${nl})`; lC.textContent = ac ?? "—"; lCs.textContent = `среднее место без него (${nc})`;
+  lNote.textContent = r.note || (!r.episodes ? "Опыта ещё нет: запусти бота v6." : !r.ready ? `Копит опыт: ещё ${r.need - r.episodes} матчей, и начнёт решать сам.` : nl + nc < 40 ? "Матчей для сравнения пока мало, числа могут прыгать." : "");
+  lTab.innerHTML = (r.table || []).length ? "<tr><th>Ситуация</th><th>Тактика</th><th>Уверенность</th></tr>" + r.table.map(x => `<tr><td>${esc(x.name)}</td><td>${x.learned ? `<b style="color:var(--green)">${esc(x.action)}</b>` : esc(x.action)}</td><td>${x.learned ? Math.round(x.sure * 100) + "%" : "ещё не знает лучше"}</td></tr>`).join("") : "<tr><td>Пока ничему: нужно хотя бы 8 матчей.</td></tr>";
+  lLes.innerHTML = d.lessons.length ? d.lessons.map(l => `<tr><td>${esc((l.t || "").slice(5, 16))}</td><td><span class="place ${l.place == 1 ? "w" : l.place <= 4 ? "t" : "l"}">${esc(l.place)}</span></td><td>${esc(l.lesson)}</td></tr>`).join("") : "<tr><td>Разборов ещё нет.</td></tr>";
+  const act = {tap: "нажал", back: "назад", refused: "отказался", finish: "итог", left_game: "вернулся в игру"};
+  lHands.innerHTML = d.hands.length ? d.hands.map(h => `<tr><td>${esc((h.t || "").slice(5, 16))}</td><td>${act[h.act] || esc(h.act)}</td><td>${esc(h.what)}${h.why ? ` <span style="color:var(--muted)">${esc(h.why)}</span>` : ""}</td></tr>`).join("") : "<tr><td>Руками ещё не пользовался.</td></tr>";
+  lMem.textContent = d.memory.length ? `Бот запомнил экранов: ${d.memory.length}. На них он нажимает сам.` : "";
+  const cv = r.curve || [], W = 520, H = 230, x = i => 30 + i * (W - 45) / Math.max(1, cv.length - 1), y = p => 15 + (p - 1) * (H - 40) / 9;
+  let g = [1, 4, 7, 10].map(p => `<line x1="30" x2="${W - 10}" y1="${y(p)}" y2="${y(p)}" stroke="#262c4d"/><text x="22" y="${y(p) + 4}" fill="#8a91b8" font-size="11" text-anchor="end">${p}</text>`).join("");
+  g += cv.map((e, i) => `<circle cx="${x(i)}" cy="${y(e.place)}" r="3" fill="${e.arm === "control" ? "#8a91b8" : "#3ddc84"}" opacity=".65"/>`).join("");
+  const L = cv.map((e, i) => [i, e]).filter(q => q[1].arm === "learn");
+  if (L.length > 9) g += `<polyline fill="none" stroke="#3ddc84" stroke-width="2.5" points="${L.slice(9).map((q, k) => { const w = L.slice(k, k + 10); return x(q[0]) + "," + y(w.reduce((s, z) => s + z[1].place, 0) / w.length); }).join(" ")}"/>`;
+  lChart.innerHTML = g;
 }
 function addMsg(role, text) {
   const d = document.createElement("div"); d.className = "msg " + role; d.textContent = text; msgs.appendChild(d); msgs.scrollTop = 1e9;
@@ -296,7 +365,7 @@ async function sendChat() {
   if (r.error) { addMsg("sys", "Ошибка: " + r.error); return; }
   chatHist.push({role: "user", content: t}, {role: "assistant", content: r.reply});
   addMsg("assistant", r.reply || "(пустой ответ)");
-  if (r.applied && Object.keys(r.applied).length) addMsg("sys", "Применил настройки: " + JSON.stringify(r.applied));
+  if (r.applied && Object.keys(r.applied).length) addMsg("sys", r.applied["руки"] ? "Делаю в игре: " + r.applied["руки"] : "Применил настройки: " + JSON.stringify(r.applied));
 }
 async function loadLogs() {
   try {
@@ -339,6 +408,7 @@ function renderStats() {
 if (location.hash) { const t = document.querySelector(`nav a[data-tab="${location.hash.slice(1)}"]`); if (t) t.click(); setTimeout(() => scrollTo(0, 0), 50); }
 refresh(); loadLogs(); loadStats();
 setInterval(refresh, 1000); setInterval(loadLogs, 2000); setInterval(() => { if (stats.classList.contains("active")) loadStats(); }, 10000);
+setInterval(() => { if (learn.classList.contains("active") || cmd.classList.contains("active")) loadLearn(); }, 3000);
 </script>
 </body>
 </html>

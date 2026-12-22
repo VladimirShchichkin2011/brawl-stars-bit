@@ -140,6 +140,10 @@ class MenuNavigator:
         self.ready_fn = None         # нажать F (задаёт бот); вернёт True, если нажатие ушло в BlueStacks
         self.last_ready_check = 0.0
         self.ready_press_t = 0.0
+        self.mem = None              # проверенные нажатия, которым научил командир (hands.Memory)
+        self.mem_try = None          # (запись, снимок, когда нажали) - ждём, помогло ли
+        self.mem_used = 0
+        self.asked = 0.0             # когда последний раз звали командира
         self.ready_tries = 0     # когда последний раз видели экран итогов (после него «Назад» можно)
         os.makedirs(DBG_DIR, exist_ok=True)
 
@@ -309,6 +313,51 @@ class MenuNavigator:
                 return name, scores[name]
         return None, max(scores.values(), default=0.0)
 
+    # ---------- незнакомый экран: вспомнить, чему научили, или позвать командира ----------
+    def commander_alive(self):
+        try:
+            return time.time() - os.path.getmtime(os.path.join(ROOT, "commander_alive.json")) < 20
+        except OSError:
+            return False
+
+    def handle_unknown(self, img, now):
+        """True - занялись экраном сами (или им занят командир)."""
+        import hands
+        if self.mem is None:
+            self.mem = hands.Memory()
+            self.eyes = hands.Eyes()
+            self.eyes.engine = self._ocr_engine()
+        waited = now - self.unknown_since
+        if waited > 3 and now - self.last_tap > 4 and self.mem_used < 6:
+            it = self.mem.find(img)
+            if it is not None:
+                if it["act"] == "tap":
+                    bad = hands.check_tap(self.eyes.texts(img), it["x"], it["y"]) if self.eyes.engine else None
+                    if bad:
+                        return False
+                    self.dev.click(it["x"], it["y"])
+                else:
+                    self.dev.keyevent(4)
+                self.mem_try, self.mem_used, self.last_tap = (it, img, now), self.mem_used + 1, now
+                self.log(f"МЕНЮ: помню этот экран - нажал «{it['text']}» (научил командир)")
+                return True
+        if waited > 15 and self.commander_alive():
+            if now - self.asked > 60:
+                self.asked = now
+                hands.jsave(hands.REQ_PATH, {"t": now, "why": "unknown"})
+                self.log("МЕНЮ: не знаю этот экран - зову командира")
+            return True
+        return False
+
+    def memory_feedback(self, screen, now):
+        """Помогло ли запомненное нажатие? Нет - в следующий раз верим ему меньше."""
+        if self.mem_try is None:
+            return
+        it, img, t = self.mem_try
+        if screen is not None or now - t > 12:
+            self.mem.learn(img, it["act"], it["x"], it["y"], it["text"], ok=screen is not None)
+            self.mem_try = None
+
     # ---------- один шаг (вызывать раз в 1-2 с, когда боя нет) ----------
     def step(self):
         img = self.screenshot()
@@ -325,6 +374,11 @@ class MenuNavigator:
             return "reading"                  # место ещё не прочитали - кнопку пока не жмём (не дольше 3 попыток)
         if screen in RESULT_SCREENS:
             self.last_result_t = now
+        self.memory_feedback(screen, now)
+        import hands
+        if hands.locked():                    # командир сейчас нажимает сам - не мешаем
+            self.unknown_since = None
+            return "commander"
         if screen in (None, "lobby") and not self.battle_fn() and self.handle_ready(img, now):
             if screen != self.last_screen or self.last_screen != "team_ready":
                 self.last_screen = "team_ready"
@@ -337,6 +391,8 @@ class MenuNavigator:
             self.last_screen = screen
         if screen is None:
             self.unknown_since = self.unknown_since or now
+            if not self.battle_fn() and self.handle_unknown(img, now):
+                return "unknown"
             after_match = now - self.last_result_t < 90      # «Назад» - только чтобы закрыть окна после матча
             if (self.allow_back and after_match and not self.battle_fn() and now - self.unknown_since > 12
                     and self.backs < 3 and now - self.last_tap > 4):
@@ -346,7 +402,7 @@ class MenuNavigator:
                 self.log("МЕНЮ: незнакомый экран 12 с - нажал «Назад»")
             return "unknown"
         self.unknown_since = None
-        self.backs = 0
+        self.backs = self.mem_used = 0
         pos = SCREENS[screen][2]
         # одну и ту же кнопку жмём не чаще раза в 3 с, а если экран не меняется после 3 нажатий - раз в 15 с
         self.same = self.same + 1 if screen == self.prev_tapped else 0
