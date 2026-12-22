@@ -356,6 +356,7 @@ class Nav:
         if ang is None:
             self.dir, self.want = None, None
             return set()
+        self._costs(now)                 # в драке идём без маршрута, но стены и упоры должны быть свежими
         def value(i):
             return math.cos(ang - i * math.pi / 4) - self.ahead(feet, i)
         sc = [value(i) for i in range(8)]

@@ -1,6 +1,6 @@
-"""Brawl Stars bot v6.3 (Эль Примо / Шелли / Эдгар / Джеки, правила + настройки из config.json).
+"""Brawl Stars bot v6.4 (Эль Примо / Шелли / Эдгар / Джеки / Гас, правила + настройки из config.json).
 
-Видит игру через YOLO (models/bs_v1.pt) + цветовую маску ядовитого газа.
+Видит игру через YOLO (models/bs_v2.pt) + цветовую маску ядовитого газа.
 Жмёт клавиши BlueStacks: WASD, Space - атака, E - супер, F - гаджет, Q - гиперзаряд.
 
 Что нового в v2:
@@ -10,6 +10,9 @@
   * все числа - в config.json, файл перечитывается на лету (его будет править LLM-тактик);
   * status.json (раз в секунду) и matches.jsonl (итог каждого матча) - данные для тактика.
 
+v6.4: (1) кубики усиления: модель bs_v2 их видит (пятый класс "cube"), cubes.py помнит, где лежат, бот идёт к ним,
+пока не исчезнут; рядом враг - сначала драка; (2) Гас: дальний боец, супер "shield" - щит на себя, когда бьют или
+подошли вплотную, в паре - на раненого союзника.
 v6.3: (1) здоровье числом (hpread.py: цифры над полоской). Осталось не больше "hp_flee" (1000) - отходим и
 лечимся, даже если враг рядом; по пути отстреливаемся, прыгуны (Эль Примо, Эдгар) ещё и отпрыгивают супером;
 отдыхаем до "hp_flee_until" полного здоровья, лучше в кустах; (2) Джеки: бьёт вокруг себя и сквозь стены
@@ -96,13 +99,14 @@ from ultralytics import YOLO
 
 from live_view import find_bluestacks, client_rect
 import brain
+from cubes import Cubes
 from hpread import HpReader
 from menus import MenuNavigator, make_ocr
 from nav import Movers, Nav, lead
 from obstacles import ObstacleMap
 
 ROOT = os.environ.get("BS_ROOT") or os.path.dirname(os.path.abspath(__file__))  # общая папка бота (задаёт приложение)
-MODEL = os.environ.get("BS_MODEL") or os.path.join(ROOT, "models", "bs_v1.pt")  # модель YOLO (выбирается в приложении)
+MODEL = os.environ.get("BS_MODEL") or os.path.join(ROOT, "models", "bs_v2.pt" if os.path.exists(os.path.join(ROOT, "models", "bs_v2.pt")) else "bs_v1.pt")  # модель YOLO (выбирается в приложении)
 LOG = os.path.join(ROOT, "bot_log.txt")
 CFG_PATH = os.path.join(ROOT, "config.json")
 STATUS_PATH = os.path.join(ROOT, "status.json")
@@ -140,6 +144,9 @@ DEFAULT_CFG = {
     "retreat_confirm": 0.4,      # здоровье должно быть низким столько секунд подряд, чтобы отступить
     "gas_self_excl": 0.06,       # вокруг себя газ не ищем (кольцо под бойцом зелёное)
     "gas_min_blob": 120,         # минимальный размер облака газа (пикс. на картинке 320 px)
+    "cube_conf": 0.42,           # с какой уверенности верим, что это кубик усиления
+    "cube_range": 0.60,          # идём к кубикам не дальше этого (доли ширины экрана), 0 - не собирать
+    "shield_hp": 0.65,           # Гас: щит на себя, если здоровья меньше и враг достаёт
     "pickup_time": 2.0,          # сколько секунд идём за кубком после сломанного ящика
     "hp_bar_full": 0.054,        # длина полной полоски здоровья (доли ширины), уточняется в матче
     "hp_retreat": 0.40,          # здоровья меньше - отступаем и не атакуем
@@ -152,7 +159,7 @@ DEFAULT_CFG = {
     "retreat_min_time": 2.5,
     "confirm_dist": 0.05,        # цель подтверждена, если и в прошлом кадре рядом была такая же
     "attack_conf": 0.45,
-    "super_type": "jump",        # jump - прыжок (Эдгар, Эль Примо), blast - мощный выстрел (Шелли), pull - стянуть врагов к себе (Джеки)
+    "super_type": "jump",        # jump - прыжок (Эдгар, Эль Примо), blast - мощный выстрел (Шелли), pull - стянуть врагов к себе (Джеки), shield - щит (Гас)
     "super_finish_hp": 0.40,     # враг слабее этого - суперим, чтобы добить
     "super_engage_hp": 0.75,     # прыжок в драку - только если у врага не больше этого (и у нас >= 50%)
     "blast_min_hp": 0.30,        # мощный супер не тратим на почти мёртвого - добьём обычной атакой
@@ -747,6 +754,8 @@ def my_hp_bar(img, box, color="green"):
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
     if color == "green":
         g = cv2.inRange(hsv, (24, 110, 130), (80, 255, 255)) > 0
+    elif color == "blue":                   # полоска союзника
+        g = cv2.inRange(hsv, (88, 110, 150), (108, 255, 255)) > 0
     else:                                   # красная полоска врага
         g = (cv2.inRange(hsv, (0, 130, 130), (7, 255, 255)) > 0) | (cv2.inRange(hsv, (172, 130, 130), (180, 255, 255)) > 0)
     g = g.astype(np.int8)
@@ -894,6 +903,7 @@ def main():
     motion = []              # (t, cam_dx, cam_dy, me_x, me_y, moving)
     no_me_since = None
     box_track = None         # [x, y, t] - последний ящик, который ломали
+    cubes = Cubes()          # кубики усиления, которые видели
     pickup = None            # [x, y, until] - туда выпал кубок силы
     hp_hist = []             # (t, доля здоровья)
     hp_full = None
@@ -976,7 +986,7 @@ def main():
                 continue
             dets.append((names[int(c)], float(s), x1, y1, x2, y2))
 
-        movable = [d[2:6] for d in dets if d[0] != "box"]
+        movable = [d[2:6] for d in dets if d[0] not in ("box", "cube")]
 
         mes = sorted([d for d in dets if d[0] == "me"], key=lambda d: -d[1])
         enemies = [d for d in dets if d[0] == "enemy"]
@@ -1180,6 +1190,13 @@ def main():
         if battle_ok:
             pilot.see_boxes([center(d) for d in boxes], now, lambda x, y: not (0.04 * w < x < 0.96 * w and (hud + 0.06) * h < y < 0.94 * h)
                             or (x < 0.2 * w and y > 0.7 * h) or (x > 0.67 * w and y > 0.6 * h))
+        if battle_ok:
+            def on_screen(x, y):         # видно ли место карты: не под кнопками и не за краем
+                sx, sy = pilot.screen((x, y))
+                return 0.03 * w < sx < 0.97 * w and (hud + 0.03) * h < sy < 0.96 * h \
+                    and not (sx < 0.19 * w and sy > 0.68 * h) and not (sx > 0.66 * w and sy > 0.58 * h)
+            cubes.update([pilot.world(center(d)) for d in dets if d[0] == "cube" and d[1] >= cfg["cube_conf"]],
+                         now, w, pilot.world(feet), on_screen)
         movers.feed([pilot.world(center(d)) for d in enemies], now, w)
 
         def in_gas(x, y):
@@ -1285,6 +1302,7 @@ def main():
             critical = False
             lock, movers, following = None, Movers(), False
             guard, trail = BoxGuard(), []
+            cubes = Cubes()
             bush_goal, think_t, advice = None, 0.0, {}
             if hudw:
                 hudw.tpl = None                 # перечитать надпись: «бойцов» (один) или «команд» (пара) - режим мог смениться
@@ -1303,7 +1321,7 @@ def main():
                    "stuck_events": match["stuck"], "max_enemies_seen": match["max_enemies"], "mode": match["mode"],
                    "shots": keys.taps["space"] - match["taps0"]["space"],
                    "supers": keys.taps["e"] - match["taps0"]["e"],
-                   "retreats": match["retreats"], "hp_min": round(match["hp_min"], 2)}
+                   "retreats": match["retreats"], "hp_min": round(match["hp_min"], 2), "cubes": cubes.taken}
             with open(MATCHES_PATH, "a", encoding="utf-8") as f:
                 f.write(json.dumps(res, ensure_ascii=False) + "\n")
             log(f"--- матч закончился: {res}")
@@ -1476,6 +1494,8 @@ def main():
                         near_n = sum(dist_(d) <= cfg["super_max"] for d in enemies_ok)
                         use_super = tgt_dist <= cfg["super_max"] and (near_n >= 2 or tgt_dist >= cfg["super_min"]) \
                             and (ehp is None or ehp >= cfg["blast_min_hp"] or tgt_dist > R)
+                    elif cfg["super_type"] == "shield":    # щит жмём ниже - он нужен и тогда, когда отступаем
+                        use_super = False
                     else:              # мощный выстрел: не тратим на того, кого добьёт обычная атака
                         use_super = (tgt_dist <= cfg["super_max"] and (ehp is None or ehp >= cfg["blast_min_hp"])
                                      and sight)
@@ -1597,6 +1617,17 @@ def main():
                     state, move = f"pickup d={pd:.2f}", (pickup[0] - mx, pickup[1] - my)
                     target, way = (pickup[0], pickup[1]), (pickup[0], pickup[1] + fdy)
 
+            # --- кубик усиления: идём к нему, пока он лежит. Враг вплотную важнее (если только кубик не под ногами) ---
+            cube = cubes.pick(pilot.world(feet), [pilot.world(center(d)) for d in enemies_ok], now, w,
+                              lambda x, y: in_gas(*pilot.screen((x, y)))) if cfg["cube_range"] > 0 and battle_ok else None
+            if cube:
+                cx_, cy_ = pilot.screen((cube["x"], cube["y"]))
+                cd_ = math.hypot(cx_ - feet[0], cy_ - feet[1]) / w
+                busy = tgt_dist is not None and state.startswith(("fight", "chase")) and tgt_dist < min(R * 1.2, 0.2)
+                if cd_ < (0.07 if busy else 0.3 if hiding else cfg["cube_range"]) and cubes.approach(cd_, now):
+                    state, pickup, box_near, idle_ok = f"кубик d={cd_:.2f}", None, False, False
+                    move, target, way = (cx_ - feet[0], cy_ - feet[1]), (cx_, cy_), (cx_, cy_)
+
             if duel:
                 state = "DUEL " + state
             elif fight_back:
@@ -1620,7 +1651,7 @@ def main():
                 elif hurt:                                # бьют из куста неизвестно откуда: не стоим, уходим
                     way = pilot.patrol(feet, now)
                     move = (way[0] - feet[0], way[1] - feet[1])
-                elif not state.startswith("pickup"):
+                elif "pickup" not in state and "кубик" not in state:      # за кубиком сходить можно: он и здоровья добавит
                     move, way = (0.0, 0.0), None         # врагов не видно и не бьют - стоим и восстанавливаемся
                     if critical and not om.in_bush(feet):    # лечиться спокойнее в кустах
                         nb = om.nearest_bush(feet, in_gas)
@@ -1649,6 +1680,27 @@ def main():
                 escaping = True
             elif gas_min > cfg["gas_danger"] + cfg["gas_exit_margin"]:
                 escaping = False                   # отошли с запасом - можно снова к целям
+            # --- щит (Гас): на себя, когда бьют или враг подошёл вплотную (щит ещё и отталкивает), иначе раненому союзнику
+            if cfg["super_type"] == "shield" and active and battle_ok and now - last["super"] > cfg["super_every"]:
+                e_d = min((dist_(d) for d in enemies_conf), default=9.0)
+                was = [v for t_, v in hp_hist if 0.5 < now - t_ <= 1.3]
+                hit = hp is not None and was and float(np.median(was)) - hp > 0.07
+                who = None
+                if e_d < 0.14 or (e_d < 0.42 and (critical or hit or (hp is not None and hp < cfg["shield_hp"]))):
+                    who = (mx, my, "себе")
+                else:
+                    for d in allies_conf:
+                        bar = my_hp_bar(img, d[2:6], "blue") if dist_(d) < 0.33 else None
+                        if bar and bar[0] / w < 0.55 * 0.048 and any(
+                                math.hypot(center(e)[0] - center(d)[0], center(e)[1] - center(d)[1]) / w < 0.3 for e in enemies_conf):
+                            who = (*center(d), "союзнику")
+                            break
+                if who:
+                    aim_at(rect, who[0], who[1])         # курсор на себе = супер без прицела, он и даёт щит себе
+                    if now - last["hyper"] > cfg["hyper_every"]:
+                        keys.tap("q"); last["hyper"] = now
+                    keys.tap("e"); last["super"] = now
+                    state += " +щит " + who[2]
             route_ang = None
             if escaping:
                 state, hurry = f"ESCAPE GAS g={gas_min:.2f}", True
@@ -1684,7 +1736,7 @@ def main():
             goal_d = math.hypot(target[0] - mx, target[1] - my) / w if target else None
             far_enough = goal_d is not None and goal_d > (R * 0.8 if state.startswith(("chase", "fight")) else 0.06)
             if not escaping and not retreating and far_enough and move != (0.0, 0.0) \
-                    and state.startswith(("chase", "box", "pickup", "fight-обход", "follow")):
+                    and state.startswith(("chase", "box", "pickup", "кубик", "fight-обход", "follow")):
                 if prog and math.hypot(target[0] - prog[0], target[1] - prog[1]) / w < 0.08:
                     prog[0], prog[1] = target
                     prog[4].append((now, pos_[0], pos_[1]))
@@ -1698,6 +1750,8 @@ def main():
                         log(f"Не могу подойти к цели ({state.split()[0]}) - топчусь на месте, пока ищу другую")
                         if state.startswith("pickup"):
                             pickup = None
+                        if state.startswith("кубик"):
+                            cubes.skip_current(now)
                         prog = None
                         pilot.drop_goal(now, target)
                 else:
@@ -1736,7 +1790,7 @@ def main():
             last["status"] = now
             st = {"t": time.strftime("%H:%M:%S"), "active": active, "in_battle": in_battle, "mode": cfg["mode"],
                   "state": state, "me_visible": bool(mes), "enemies": len(enemies), "enemies_reachable": len(enemies_ok),
-                  "boxes": len(boxes), "hp": round(hp, 2) if hp is not None else None,
+                  "boxes": len(boxes), "cubes": len(cubes.items), "cubes_taken": cubes.taken, "hp": round(hp, 2) if hp is not None else None,
                   "retreating": retreating, "duel": duel, "fight_back": fight_back, "walls_known": om.walk is not None, "gas_nearest": round(gas_min, 3) if gas_min < 9 else None, "fps": round(fps, 1), "speed": prof.text}
             try:
                 with open(STATUS_PATH + ".tmp", "w", encoding="utf-8") as f:
@@ -1764,7 +1818,7 @@ def main():
             vis[gm] = (vis[gm] // 2 + np.array([127, 0, 127], np.uint8))
         P = lambda x, y: (int(x * k), int(y * k))
         for cls, s_, x1, y1, x2, y2 in dets:
-            col = {"me": (80, 220, 80), "ally": (255, 200, 60), "enemy": (60, 60, 255), "box": (0, 200, 255)}[cls]
+            col = {"me": (80, 220, 80), "ally": (255, 200, 60), "enemy": (60, 60, 255), "box": (0, 200, 255)}.get(cls, (255, 0, 255))
             cv2.rectangle(vis, P(x1, y1), P(x2, y2), col, 2)
         cv2.circle(vis, P(mx, my), int(R * w * k), (200, 200, 200), 1)
         if target:

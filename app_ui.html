@@ -38,6 +38,10 @@
   label { display: block; color: var(--muted); font-size: 12px; margin: 10px 0 4px; }
   select, input[type=text], input[type=password], input[type=number], textarea {
     width: 100%; background: var(--panel2); color: var(--text); border: 1px solid var(--line); border-radius: 9px; padding: 8px 10px; font: inherit; }
+  .cls { display: grid; grid-template-columns: 120px 1fr; gap: 10px; align-items: center; padding: 6px 0; border-top: 1px solid var(--line); }
+  .cls:first-child { border-top: 0; }
+  .clsn { font-weight: 600; font-size: 13px; }
+  .cls .none { opacity: .5; font-size: 13px; }
   .chips { display: flex; flex-wrap: wrap; gap: 6px; }
   .chip { padding: 7px 12px; border-radius: 9px; background: var(--panel2); border: 1px solid var(--line); cursor: pointer; font-weight: 600; color: var(--text); }
   .chip.sel { background: var(--yellow); color: #121528; border-color: var(--yellow); }
@@ -105,7 +109,7 @@
           <label>Модель зрения (YOLO)</label>
           <select id="yolo"></select>
           <label>Боец</label>
-          <div id="brawlers" class="chips"></div>
+          <div id="brawlers"></div>
           <div class="hint">Выбери того, кем играешь в игре — от этого зависит дистанция и тактика.</div>
           <label>Остановиться после матчей (0 — играть без конца)</label>
           <input id="maxm" type="number" min="0" value="0" onchange="setMax()">
@@ -268,20 +272,32 @@ async function refresh() {
   sState.textContent = fresh ? (st.state || "—") : (S.bot.running ? "запускается..." : "бот не запущен");
   sHp.style.width = (fresh && st.hp != null ? Math.round(st.hp * 100) : 0) + "%";
   sHp.style.background = st.hp < 0.4 ? "var(--red)" : "var(--green)";
-  sEn.textContent = fresh ? `${st.enemies ?? 0} (ящики: ${st.boxes ?? 0})` : "—";
+  sEn.textContent = fresh ? `${st.enemies ?? 0} (ящики: ${st.boxes ?? 0}, кубики: ${st.cubes ?? 0}, собрано: ${st.cubes_taken ?? 0})` : "—";
   sGas.textContent = fresh ? (st.gas_nearest == null ? "далеко" : st.gas_nearest) : "—";
   sMode.textContent = S.config.mode || "—"; sFps.textContent = fresh ? st.fps : "—";
 }
 function fillVersions() {
   version.innerHTML = S.versions.map(v => `<option value="${v.id}">${v.id}</option>`).join("") || `<option value="">bot.py</option>`;
   if (S.versions.length) version.value = S.versions[S.versions.length - 1].id;   // самая новая
-  version.onchange = () => verInfo.textContent = (S.versions.find(v => v.id === version.value) || {}).info || ""; version.onchange();
+  version.onchange = () => { verInfo.textContent = (S.versions.find(v => v.id === version.value) || {}).info || ""; pickYolo(); }; version.onchange();
+}
+function pickYolo() {      // кубики видит bs_v2, но её понимают только версии с v6.4; старым нужна bs_v1
+  const m = S.yolo_models, [a, b] = version.value.replace("v", "").split(".").map(Number);
+  const want = a > 6 || (a === 6 && b >= 4) ? m[m.length - 1] : (m.includes("bs_v1.pt") ? "bs_v1.pt" : m[0]);
+  if (yolo.options.length && want) yolo.value = want;
 }
 function init() {
   inited = true;
   fillVersions();
-  yolo.innerHTML = S.yolo_models.map(m => `<option>${m}</option>`).join("");
-  brawlers.innerHTML = S.brawlers.map(b => `<span class="chip" data-id="${b.id}">${b.name}</span>`).join("");
+  yolo.innerHTML = S.yolo_models.map(m => `<option>${m}</option>`).join(""); pickYolo();
+  const known = new Set(S.classes.map(c => c.id));
+  const groups = S.classes.concat(S.brawlers.some(b => !known.has(b.class)) ? [{id: "", name: "Без класса"}] : []);
+  brawlers.innerHTML = groups.map(c => {
+    const list = S.brawlers.filter(b => c.id ? b.class === c.id : !known.has(b.class));
+    return `<div class="cls"><span class="clsn">${c.name}</span><div class="chips">` + (list.length
+      ? list.map(b => `<span class="chip" data-id="${b.id}">${b.name}</span>`).join("")
+      : `<span class="none">пока никого</span>`) + `</div></div>`;
+  }).join("");
   document.querySelectorAll("#brawlers .chip").forEach(c => c.onclick = async () => {
     const r = await api("/api/brawler", {brawler: c.dataset.id}); toast(r.ok ? "Боец: " + c.textContent : (r.error || "ошибка")); refresh(); });
   maxm.value = S.config.max_matches || 0;

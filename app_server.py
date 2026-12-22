@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 PORT = 8765
-APP = "6.3"                 # версия приложения: по ней узнаём, что в фоне осталась старая копия
+APP = "6.4"                 # версия приложения: по ней узнаём, что в фоне осталась старая копия
 PY = os.path.join(ROOT, "yolo-env", "Scripts", "python.exe")
 if not os.path.exists(PY):
     PY = sys.executable.replace("pythonw.exe", "python.exe")
@@ -46,9 +46,14 @@ VERSION_INFO = {
     "v6.0": "Учится на своих матчах, прячется в кустах; командир видит игру, учит и нажимает сам",
     "v6.1": "v6 с исправлениями: медленные модели, победы в паре, место 6",
     "v6.2": "Новое движение: идёт по маршруту в обход стен, не крутится; прыжок Эль Примо с упреждением",
-    "v6.3": "Видит здоровье числом: на последних 1000 отходит лечиться; новый боец Джеки (самая новая)",
+    "v6.3": "Видит здоровье числом: на последних 1000 отходит лечиться; новый боец Джеки",
+    "v6.4": "Видит кубики усиления и собирает их; Гас со щитом; бойцы разложены по классам (самая новая)",
 }
-BRAWLER_NAMES = {"shelly": "Шелли", "edgar": "Эдгар", "el_primo": "Эль Примо", "jacky": "Джеки"}
+# семь классов бойцов, как в игре. Новый боец: положить presets/<id>.json и вписать сюда его класс
+CLASSES = [("assassin", "Убийцы"), ("tank", "Танки"), ("marksman", "Снайперы"), ("damage", "Дамаг-диллеры"),
+           ("artillery", "Артиллерия"), ("control", "Контроль"), ("support", "Поддержка")]
+BRAWLER_CLASS = {"edgar": "assassin", "el_primo": "tank", "jacky": "tank", "shelly": "damage", "gus": "support"}
+BRAWLER_NAMES = {"shelly": "Шелли", "edgar": "Эдгар", "el_primo": "Эль Примо", "jacky": "Джеки", "gus": "Гас"}
 KEEP_ON_SWITCH = ("mode", "auto_menus", "max_matches", "debug_shots", "preview_w", "follow_ally", "brain", "brain_control_every", "hp_flee")
 MODES = ["auto", "aggressive", "defensive", "farm"]
 BOUNDS = {
@@ -335,7 +340,9 @@ def state():
         "config": {k: cfg.get(k) for k in ("brawler", "mode", "max_matches", "hp_retreat", "attack_range", "follow_ally", "brain")},
         "versions": [{"id": v, "info": VERSION_INFO.get(v, "")} for v in vers],
         "yolo_models": sorted(os.path.basename(p) for p in glob.glob(os.path.join(ROOT, "models", "*.pt"))),
+        "classes": [{"id": i, "name": n} for i, n in CLASSES],
         "brawlers": [{"id": os.path.splitext(os.path.basename(p))[0],
+                      "class": BRAWLER_CLASS.get(os.path.splitext(os.path.basename(p))[0], ""),
                       "name": BRAWLER_NAMES.get(os.path.splitext(os.path.basename(p))[0], os.path.splitext(os.path.basename(p))[0])}
                      for p in sorted(glob.glob(os.path.join(ROOT, "presets", "*.json")))],
         "cmd": {"base_url": base, "model": model, "key_set": bool(key),
