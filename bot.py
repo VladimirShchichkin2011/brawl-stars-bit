@@ -1,4 +1,4 @@
-"""Brawl Stars bot v6.7.3 (Эль Примо / Шелли / Эдгар / Джеки / Гас, правила + настройки из config.json).
+"""Brawl Stars bot v6.7.4 (Эль Примо / Шелли / Эдгар / Джеки / Гас / Булл, правила + настройки из config.json).
 
 Видит игру через YOLO (models/bs_v2.pt) + цветовую маску ядовитого газа.
 Жмёт клавиши BlueStacks: WASD, Space - атака (прицельно - правая кнопка мыши), E - супер, Shift - супер без направления, F - гаджет, Q - гиперзаряд.
@@ -10,6 +10,8 @@
   * все числа - в config.json, файл перечитывается на лету (его будет править LLM-тактик);
   * status.json (раз в секунду) и matches.jsonl (итог каждого матча) - данные для тактика.
 
+v6.7.4: новый боец Булл (танк). Супер "charge" - рывок на 11 блоков насквозь через врагов и стены: к далёкому врагу,
+добить раненого, до которого не достаёт дробовик, и для побега; не рвёмся, если конец рывка в газу или в толпе.
 v6.7.3: доводим дело до конца. (1) BoxGoal: начатый ящик помним на карте и доламываем; важнее него - враг на опасном
 расстоянии, раненый рядом, урон, газ, мало здоровья; (2) Foes: здоровье врагов помним, даже когда полоску не видно
 (короче 10% она не читается, и враг с 200 HP считался здоровым), раненого в досягаемости не меняем на соседа;
@@ -191,7 +193,8 @@ DEFAULT_CFG = {
     "retreat_min_time": 2.5,
     "confirm_dist": 0.05,        # цель подтверждена, если и в прошлом кадре рядом была такая же
     "attack_conf": 0.45,
-    "super_type": "jump",        # jump - прыжок (Эдгар, Эль Примо), blast - мощный выстрел (Шелли), pull - стянуть врагов к себе (Джеки), shield - щит (Гас)
+    "super_type": "jump",        # jump - прыжок (Эдгар, Эль Примо), blast - мощный выстрел (Шелли), pull - стянуть врагов к себе (Джеки), shield - щит (Гас), charge - рывок насквозь (Булл)
+    "charge_tiles": 11.0,        # длина рывка в блоках: он всегда летит до конца, даже если враг ближе
     "super_finish_hp": 0.40,     # враг слабее этого - суперим, чтобы добить
     "super_engage_hp": 0.75,     # прыжок в драку - только если у врага не больше этого (и у нас >= 50%)
     "blast_min_hp": 0.30,        # мощный супер не тратим на почти мёртвого - добьём обычной атакой
@@ -1442,6 +1445,13 @@ def main():
             hit, _ = gas_ray(gmask, w, (mx, my), math.atan2(y - my, x - mx), gas_r0, d_, gas_hud_y)
             return hit < d_
 
+        def charge_ok(dx_, dy_, crowd=2):
+            """Можно ли рваться в эту сторону: рывок летит на всю длину, конец не должен быть в газу или в толпе."""
+            a_, b_ = dx_ / TILE[0], dy_ / TILE[1]
+            k_ = cfg["charge_tiles"] / max(1e-6, math.hypot(a_, b_))
+            ex, ey = mx + dx_ * k_, my + dy_ * k_
+            return not in_gas(ex, ey) and sum(math.hypot(center(d)[0] - ex, center(d)[1] - ey) / w < 0.12 for d in enemies_ok) <= crowd
+
         # точки на карте сдвигаются вместе с картой
         for ig in ignore:
             ig[0] += cdx; ig[1] += cdy
@@ -1843,6 +1853,13 @@ def main():
                         near_n = sum(dist_(d) <= cfg["super_max"] for d in enemies_ok)
                         use_super = tgt_dist <= cfg["super_max"] and (near_n >= 2 or tgt_dist >= cfg["super_min"]) \
                             and (ehp is None or ehp >= cfg["blast_min_hp"] or tgt_dist > R)
+                    elif cfg["super_type"] == "charge":
+                        # рывок летит на всю длину: вблизи он унесёт нас мимо врага, поэтому рвёмся к далёкому
+                        # или добиваем того, до кого не достаёт дробовик
+                        T_ = tiles_between((mx, my), (tx, ty), w)
+                        use_super = T_ <= cfg["charge_tiles"] and tgt_dist > R and charge_ok(tx - mx, ty - my) and (
+                            (ehp is not None and ehp <= foes.LOW) or
+                            (T_ >= cfg["charge_tiles"] * 0.5 and (ehp is None or ehp <= 0.85) and (hp is None or hp >= 0.5)))
                     elif cfg["super_type"] == "shield":    # щит жмём ниже - он нужен и тогда, когда отступаем
                         use_super = False
                     else:              # мощный выстрел: не тратим на того, кого добьёт обычная атака
@@ -2079,9 +2096,9 @@ def main():
                         # враг достаёт нас - значит, лечения всё равно нет: отходим и стреляем (ходьбе это не мешает)
                         if cd < R and now - last["fire"] > cfg["fire_every"]:
                             fire_at(ce)
-                        if cfg["super_type"] == "jump" and cd < 0.2 and way is not None and now - last["super"] > cfg["super_every"]:
+                        if cfg["super_type"] in ("jump", "charge") and cd < 0.2 and way is not None and now - last["super"] > cfg["super_every"]:
                             d_ = math.hypot(way[0] - feet[0], way[1] - feet[1])
-                            if d_ / w > 0.12:                  # супер, если накопился, - чтобы отпрыгнуть
+                            if d_ / w > 0.12 and (cfg["super_type"] == "jump" or charge_ok(way[0] - feet[0], way[1] - feet[1], 0)):      # супер, если накопился, - чтобы отпрыгнуть
                                 aim_at(rect, *way)
                                 keys.tap("e"); last["super"] = now
                 target = None
