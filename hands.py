@@ -71,7 +71,10 @@ def _closest(words, text):
 
 def _matches(words, t, limit=0.36):
     s = skel(t)
-    d = _closest(words, s)
+    # слово внутри длинной надписи должно совпасть точнее: ник «RealKonsta» похож на «оплата», и из-за него
+    # любой экран с этим другом считался оплатой - нельзя было нажать даже «ПОНЯТНО»
+    d = min((x for x, n in ((_dist(skel(w), s), len(skel(w))) for w in words) if x <= (limit if len(s) <= n + 2 else min(limit, 0.25))),
+            default=1.0)
     return d <= limit and d <= _closest(SAFE_WORDS, s)
 
 

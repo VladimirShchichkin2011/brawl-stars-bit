@@ -40,6 +40,7 @@ class Nav:
         self.cam = [0.0, 0.0]                    # мировые координаты левого верхнего угла экрана
         self.wall = np.zeros((N, N), np.float32)     # > 1 - стена, < 0 - точно пол
         self.gas = np.zeros((N, N), np.float32)      # > 1 - газ (он только наступает, поэтому помним)
+        self.solid = np.zeros((N, N), np.float32)    # то же, но только то, что держит пули (без воды) - для прицельной стрельбы
         self.bump = np.zeros((N, N), np.float64)     # до какого времени клетка «сюда упёрлись»
         self.bump_n = np.zeros((N, N), np.float32)   # сколько раз сюда упирались: чем больше, тем вернее, что стена
         self.seen = np.zeros((N, N), np.float32)     # когда проходили рядом (0 - никогда)
@@ -84,7 +85,7 @@ class Nav:
         buf[oy:oy + H, ox:ox + W] = m
         return cv2.resize(buf, (bw, bh), interpolation=cv2.INTER_AREA)
 
-    def observe(self, walk, known, gas, feet, now, mes=True):
+    def observe(self, walk, known, gas, feet, now, mes=True, solid=None):
         """walk - где пол (или None, если не разобрали), known - где картинке можно верить, gas - маска газа."""
         ref = known if known is not None else gas
         if ref is not None:
@@ -107,6 +108,8 @@ class Nav:
                 kn = self._block(known.astype(np.float32), ox, oy)
                 if walk is not None:
                     put(self.wall, self._block((~walk & known).astype(np.float32), ox, oy), kn, 0.35, 0.3, -3.0, 4.0, 0.5, 0.25)
+                if solid is not None:
+                    put(self.solid, self._block((solid & known).astype(np.float32), ox, oy), kn, 0.35, 0.3, -3.0, 4.0, 0.5, 0.25)
             if gas is not None:
                 H, W = gas.shape
                 kg = np.zeros((H, W), np.float32)
@@ -121,6 +124,25 @@ class Nav:
             self.wall[j, i] = -3.0
             self.bump[j, i] = 0.0
             self.seen[max(0, j - 5):j + 6, max(0, i - 5):i + 6] = now % 1e6
+
+    def shot_wall(self, a, b):
+        """Помним ли стену на линии выстрела от a до b (экран): True - стена, False - там точно пол, None - ещё не знаем.
+        Память нужна, потому что бойцы и ящики закрывают собой стены, а вспышки и снаряды на миг сами похожи на стены."""
+        w, (ax, ay), (bx, by) = self.w, self.world(a), self.world(b)
+        n = math.hypot(bx - ax, by - ay)
+        t = TILE[0] * w
+        if n < 1.2 * t:
+            return False
+        ux, uy, c, hits, floor = (bx - ax) / n, (by - ay) / n, CELL * self.k, 0, []
+        ks = np.arange(0.3 * t, n - 0.45 * t, 0.08 * t)
+        for off in (-0.22 * t, 0.0, 0.22 * t):
+            i = np.clip(np.floor((ax + ux * ks - uy * off) / c).astype(int) + N // 2, 0, N - 1)
+            j = np.clip(np.floor((ay + uy * ks + ux * off) / c).astype(int) + N // 2, 0, N - 1)
+            floor.append(float((self.solid[j, i] < -1.0).mean()))
+            line = self.solid[j, i] > 1.0
+            edge = np.flatnonzero(np.diff(np.concatenate(([0], line.view(np.int8), [0]))))
+            hits += len(edge) > 0 and (edge[1::2] - edge[::2]).max() >= 4
+        return True if hits >= 2 else False if min(floor) > 0.85 else None
 
     def see_boxes(self, pts, now, hidden):
         """Ящики запоминаем: когда вокруг пусто, идём к ближайшему, а не куда глаза глядят.
@@ -533,6 +555,11 @@ class Movers:
         vx, vy = float((tt * a[:, 1]).sum()) / s / w / TILE[0], float((tt * a[:, 2]).sum()) / s / w / TILE[1]
         v = math.hypot(vx, vy)
         return (vx, vy) if 0.8 < v < 9 else None
+
+
+def tiles_between(a, b, w):
+    """Расстояние в блоках: по вертикали блок на экране ниже, поэтому доли ширины врут."""
+    return math.hypot((b[0] - a[0]) / TILE[0], (b[1] - a[1]) / TILE[1]) / w
 
 
 def lead(p, v, tiles, w):

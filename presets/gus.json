@@ -41,5 +41,11 @@
   "enemy_bar_full": 0.042,
   "low_hp_weight": 0.8,
   "super_type": "shield",
-  "debug_shots": "last_match"
+  "debug_shots": "last_match",
+  "aim": true,
+  "shot_range": 8.6,
+  "shot_speed": 9.0,
+  "shot_lead": 0.8,
+  "reload": 1.5,
+  "keep_dist": 5.0
 }

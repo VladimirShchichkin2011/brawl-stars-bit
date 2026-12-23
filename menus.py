@@ -5,6 +5,9 @@
   * лобби:          ИГРАТЬ
   * итоги матча:    ИГРАТЬ СНОВА; нет её или не срабатывает (3 нажатия, 12 с) - синяя кнопка справа внизу
                     («ДАЛЕЕ», потом «ВЫЙТИ»), и из лобби - снова ИГРАТЬ
+    В паре/команде: жёлтая кнопка (напарник поднял руку, идёт отсчёт «6с.») - жмём сразу, пока время не вышло;
+    серая (напарник отказался) - «ДАЛЕЕ», «ВЫЙТИ», ИГРАТЬ
+  * подарок «ПОБЕДЫ ДНЯ», звёздный приз: нажимаем в середину, пока не откроется и не закроется
   * окна сразу после матча (награды, новости): «ПРОДОЛЖИТЬ», «ЗАБРАТЬ», «ПОНЯТНО», «ЗАКРЫТЬ»... Покупки,
     цены и магазин не нажимаются никогда (проверка hands.check_tap)
   * подбор игроков: ничего (ждём; красную «Выйти» не трогаем)
@@ -106,7 +109,12 @@ NEXT_POS = (1693, 995)                                  # синяя кнопк�
 MENU_SCREENS = set(SCREENS) | {"result_next"}
 AFTER_MATCH = 180.0                                     # столько секунд после боя ищем кнопки итогов и окон
 # что можно нажать в окне после матча (сравниваем с допуском на ошибки OCR, вся надпись целиком)
-POPUP_WORDS = ["продолжить", "далее", "забрать", "получить", "пропустить", "понятно", "закрыть", "позже", "хорошо", "принять"]
+POPUP_WORDS = ["продолжить", "далее", "забрать", "получить", "пропустить", "понятно", "закрыть", "позже", "хорошо", "принять", "вперёд", "bepea"]      # bepea - так OCR читает «ВПЕРЁД»
+# заголовок экрана с подарком: его открывают нажатиями в середину
+GIFT_RE = re.compile(r"[o0][s56b][e3][adl4]?b?[i1l|]?[ad4][h]")          # «ПОБЕДЫ ДНЯ» (OCR: NOSEAbI AHA, O6EAbIAHA)
+GIFT_WORDS = ["звёздный приз", "звёздный дроп"]
+GIFT_POS = ((960, 600), (960, 330), (520, 600), (1400, 520))              # куда нажимать: первое место, где нет цифр и кнопок
+GIFT_TIME = 14.0                                        # столько секунд после последнего узнанного подарка ещё нажимаем
 # если на экране видно несколько кнопок - какую считать главной
 PRIORITY = ["play_again", "lobby", "spectator_exit", "matchmaking", "result_exit"]          # на любом из них клавиатуру трогать НЕЛЬЗЯ
 THRESH = 0.72
@@ -157,6 +165,8 @@ class MenuNavigator:
         self.again_taps, self.again_t = 0, 0.0      # сколько раз и с какого времени жмём «ИГРАТЬ СНОВА» на этом экране
         self.popups, self.last_popup_look = 0, 0.0
         self.asked = 0.0             # когда последний раз звали командира
+        self.gift_t = 0.0            # когда последний раз видели экран с подарком
+        self.gift_taps, self.gift_look = 0, 0.0
         self.ready_tries = 0     # когда последний раз видели экран итогов (после него «Назад» можно)
         os.makedirs(DBG_DIR, exist_ok=True)
 
@@ -333,6 +343,17 @@ class MenuNavigator:
     def after_match(self, now):
         return now - max(self.last_result_t, self.last_battle_t) < AFTER_MATCH
 
+    @staticmethod
+    def again_color(img):
+        """Цвет кнопки «ИГРАТЬ СНОВА»: "yellow" - можно нажать, "gray" - напарник отказался, None - её тут нет.
+        Шаблон в паре не совпадает: на кнопке появляется отсчёт «6с.», а надпись сдвигается вверх."""
+        c = cv2.cvtColor(img[950:1035:2, 1070:1480:2], cv2.COLOR_BGR2HSV).reshape(-1, 3)
+        if not len(c):
+            return None
+        if ((c[:, 0] > 15) & (c[:, 0] < 32) & (c[:, 1] > 150) & (c[:, 2] > 180)).mean() > 0.35:
+            return "yellow"
+        return "gray" if ((c[:, 1] < 25) & (c[:, 2] > 140) & (c[:, 2] < 235)).mean() > 0.35 else None
+
     def next_button(self, img):
         """Синяя кнопка справа внизу («ДАЛЕЕ», «ВЫЙТИ», «ПРОДОЛЖИТЬ»): ровный синий цвет и белая надпись на нём."""
         c = cv2.cvtColor(img[950:1040:3, 1560:1830:3], cv2.COLOR_BGR2HSV).reshape(-1, 3)
@@ -344,6 +365,37 @@ class MenuNavigator:
         import hands
         texts = [t for t, _, _ in self.read(img, (1430, 930, 1920, 1070), 1.0)]
         return any(sum(ch.isalpha() for ch in t) >= 3 for t in texts) and not any(hands.is_forbidden(t) for t in texts)
+
+    def handle_gift(self, img, now):
+        """«ПОБЕДЫ ДНЯ» и другие подарки: коробку и звезду открывают нажатиями в середину. True - занялись этим."""
+        import hands
+        if self._ocr_engine() is None:
+            return False
+        if now - self.gift_t > GIFT_TIME:
+            self.gift_taps = 0
+        if now - self.gift_look > 1.0:
+            self.gift_look = now
+            for t, _, _ in self.read(img, (0, 0, 1500, 260), 1.0):
+                sk = hands.skel(t)
+                if GIFT_RE.search(look(t)) or any(abs(len(sk) - len(hands.skel(g))) <= 3 and hands._dist(hands.skel(g), sk) <= 0.28 for g in GIFT_WORDS):
+                    self.gift_t = now
+                    break
+        if now - self.gift_t > GIFT_TIME or self.gift_taps >= 30:
+            return False
+        if now - self.last_tap < 1.0:
+            return True
+        eyes = hands.Eyes()
+        eyes.engine = self._ocr_engine()
+        texts = eyes.texts(img)
+        pos = next((p for p in GIFT_POS if hands.check_tap(texts, *p) is None), None)
+        if pos is None:
+            self.gift_t = 0.0                  # цена или магазин - это уже не подарок
+            return False
+        if now != self.gift_t and self.handle_popup(img, now):
+            return True                        # подарок открылся, на экране кнопка «ЗАБРАТЬ» / «ПРОДОЛЖИТЬ»
+        self.gift_taps += 1
+        self.tap(*pos, "gift", img)
+        return True
 
     def handle_popup(self, img, now):
         """Окно сразу после матча: нажимаем «ПРОДОЛЖИТЬ», «ЗАБРАТЬ», «ПОНЯТНО»... True - нажали."""
@@ -410,6 +462,11 @@ class MenuNavigator:
             self.mem.learn(img, it["act"], it["x"], it["y"], it["text"], ok=screen is not None)
             self.mem_try = None
 
+    @staticmethod
+    def _locked():
+        import hands
+        return hands.locked()
+
     # ---------- один шаг (вызывать раз в 1-2 с, когда боя нет) ----------
     def step(self):
         img = self.screenshot()
@@ -417,8 +474,18 @@ class MenuNavigator:
             return "no_adb"
         screen, score = self.classify(img)
         now = time.time()
-        if screen is None and not self.battle_fn() and self.after_match(now) and self.next_button(img):
-            screen, score = "result_next", 1.0
+        color = None
+        if screen in (None, "play_again", "result_exit") and not self.battle_fn() and self.after_match(now) and self.next_button(img):
+            color = self.again_color(img)
+            if color == "yellow":
+                screen, score = "play_again", 1.0
+            elif color == "gray" or screen is None:
+                screen, score = "result_next", 1.0
+        if color == "yellow" and self.again_taps == 0 and now - self.last_tap > 2 and not self.too_many_kicks(now) and not self._locked():
+            # напарник ждёт, а отсчёт идёт: сначала нажимаем, итоги читаем с этого же снимка
+            self.again_taps, self.again_t = 1, now
+            self.tap(*SCREENS["play_again"][2], "play_again", img)
+            self.prev_tapped = "play_again"
         self.screen, self.screen_t = screen, now
         if screen == "spectator_exit":
             self.died = True
@@ -445,6 +512,9 @@ class MenuNavigator:
             self.last_screen = screen
         if screen is None:
             self.unknown_since = self.unknown_since or now
+            if not self.battle_fn() and self.handle_gift(img, now):
+                self.unknown_since = now
+                return "gift"
             if (not self.battle_fn() and self.after_match(now) and now - self.unknown_since > 2
                     and self.handle_popup(img, now)):
                 return "popup"
@@ -463,19 +533,22 @@ class MenuNavigator:
         if screen == "lobby":
             self.last_result_t = now if self.after_match(now) else self.last_result_t      # из лобби вышло окно - закроем и его
         self.backs = self.mem_used = self.popups = 0
-        if screen != "play_again":
+        if screen != "play_again" and color != "gray":
             self.again_taps = 0
+        if color == "gray" and self.again_taps and now - self.again_t < 6:
+            return screen                      # только что подняли руку - дадим напарнику ответить
         pos = NEXT_POS if screen == "result_next" else SCREENS[screen][2]
         # одну и ту же кнопку жмём не чаще раза в 3 с, а если экран не меняется после 3 нажатий - раз в 15 с
         self.same = self.same + 1 if screen == self.prev_tapped else 0
         wait = 3 if self.same < 3 else 15
+        team = self.kind_fn() in ("duo", "timer")
         if screen == "play_again":
-            wait = 4                           # три попытки подряд, потом выходим (ниже)
+            wait = 8 if team else 4            # три попытки, потом выходим (ниже); в команде ждём, пока ответит напарник
         if screen == "lobby" and self.prev_tapped == "lobby":
             wait = LOBBY_RETAP                 # нажали «ИГРАТЬ», а лобби осталось - ждём команду, не дёргаем
         if screen in ("lobby", "play_again") and self.too_many_kicks(now):
             return screen
-        if screen == "play_again" and self.again_taps >= 3 and now - self.again_t > 11:
+        if screen == "play_again" and self.again_taps >= (2 if team else 3) and now - self.again_t > (15 if team else 11):
             if now - self.last_tap > 3:            # кнопка есть, но не работает - выходим в лобби и играем оттуда
                 self.log("МЕНЮ: «ИГРАТЬ СНОВА» не срабатывает - выхожу в лобби")
                 self.tap(*NEXT_POS, "result_next", img)
