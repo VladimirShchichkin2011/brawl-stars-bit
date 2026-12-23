@@ -178,9 +178,20 @@
         </div>
       </div>
       <div class="stack">
+        <div class="card" id="goalCard" style="display:none">
+          <h3>Цель</h3>
+          <div class="row" style="justify-content:space-between"><b id="gName"></b><span id="gCups" style="color:var(--yellow)"></span></div>
+          <div class="hpbar" style="margin:8px 0"><i id="gBar" style="background:var(--yellow)"></i></div>
+          <div id="gInfo" class="hint"></div>
+          <div class="row" style="margin-top:10px">
+            <button id="gGo" class="green" style="flex:1" onclick="goalCmd(this.dataset.cmd)">▶ Начать</button>
+            <button id="gPause" class="ghost" style="flex:1" onclick="goalCmd('pause')">Пауза</button>
+            <button class="ghost" style="flex:1" onclick="goalCmd('cancel')">Снять цель</button>
+          </div>
+        </div>
         <div class="card chat">
           <h3>Чат с командиром</h3>
-          <div id="msgs" class="msgs"><div class="msg sys">Спроси, как идут дела, попроси изменить поведение («играй агрессивнее») или что-то сделать в игре («зайди в почту и забери награду»).</div></div>
+          <div id="msgs" class="msgs"><div class="msg sys">Поставь цель: «запушь прайм на Гасе». Ещё можно написать «статус», «пауза», «продолжи», «стоп». Или спроси, как идут дела, попроси изменить поведение («играй агрессивнее») или что-то сделать в игре («зайди в почту и забери награду»).</div></div>
           <div class="row" style="margin-top:10px">
             <input id="chatIn" type="text" placeholder="Написать командиру..." onkeydown="if(event.key==='Enter')sendChat()">
             <button onclick="sendChat()">Отправить</button>
@@ -321,6 +332,7 @@ async function startAll() {
 }
 async function stopAll() {
   if (S.bot.running) await api("/api/bot/stop", {});
+  await api("/api/goal", {cmd: "pause"});
   if (S.commander.running) await api("/api/commander/stop", {});
   toast("Всё остановлено"); setTimeout(refresh, 400);
 }
@@ -395,8 +407,28 @@ async function sendChat() {
   if (r.error) { addMsg("sys", "Ошибка: " + r.error); return; }
   chatHist.push({role: "user", content: t}, {role: "assistant", content: r.reply});
   addMsg("assistant", r.reply || "(пустой ответ)");
+  loadGoal();
   if (r.applied && Object.keys(r.applied).length) addMsg("sys", r.applied["руки"] ? "Делаю в игре: " + r.applied["руки"] : "Применил настройки: " + JSON.stringify(r.applied));
 }
+let newsSeen = null;
+async function loadGoal() {
+  let d; try { d = await api("/api/goal"); } catch (e) { return; }
+  if (d.error || !("active" in d)) return;
+  const last = d.news.length ? d.news[d.news.length - 1].id : 0;
+  // при открытии окна показываем последнюю новость, дальше - только новые
+  d.news.filter(n => newsSeen === null ? n.id === last : n.id > newsSeen).forEach(n => { addMsg("assistant", n.text); if (newsSeen !== null) toast("Командир написал в чат"); });
+  newsSeen = last;
+  const g = d.active; goalCard.style.display = g ? "block" : "none"; if (!g) return;
+  const c = g.sum.cups, from = g.first ?? 0;
+  gName.textContent = g.name + (d.queue.length ? ` (в очереди ещё ${d.queue.length})` : "");
+  gCups.textContent = (c ?? "?") + " / " + g.target;
+  gBar.style.width = c == null ? "0%" : Math.max(2, Math.min(100, Math.round(100 * (c - from) / Math.max(1, g.target - from)))) + "%";
+  gInfo.textContent = d.text;
+  const wait = g.status === "proposed", paused = g.status === "paused";
+  gGo.style.display = wait || paused ? "" : "none"; gGo.dataset.cmd = wait ? "yes" : "resume"; gGo.textContent = wait ? "▶ Начать" : "▶ Продолжить";
+  gPause.style.display = wait || paused ? "none" : "";
+}
+async function goalCmd(cmd) { const r = await api("/api/goal", {cmd}); addMsg("assistant", r.reply || r.error); loadGoal(); }
 async function loadLogs() {
   try {
     const r = await api("/api/logs");
@@ -436,7 +468,7 @@ function renderStats() {
     Object.entries(STATS.by).map(([b, x]) => `<tr><td>${esc(STATS.names[b] || b)}</td><td>${x.n}</td><td>${x.wins}</td><td>${Math.round(100 * x.top4 / x.n)}%</td><td>${x.losses}</td><td>${x.avg}</td></tr>`).join("");
 }
 if (location.hash) { const t = document.querySelector(`nav a[data-tab="${location.hash.slice(1)}"]`); if (t) t.click(); setTimeout(() => scrollTo(0, 0), 50); }
-refresh(); loadLogs(); loadStats();
+refresh(); loadLogs(); loadStats(); loadGoal(); setInterval(loadGoal, 2500);
 setInterval(refresh, 1000); setInterval(loadLogs, 2000); setInterval(() => { if (stats.classList.contains("active")) loadStats(); }, 10000);
 setInterval(() => { if (learn.classList.contains("active") || cmd.classList.contains("active")) loadLearn(); }, 3000);
 </script>

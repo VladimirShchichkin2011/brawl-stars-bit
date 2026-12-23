@@ -16,11 +16,15 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import goals
+
 ROOT = os.path.dirname(os.path.abspath(__file__))
+BOOT = uuid.uuid4().hex      # по нему foreman.py замечает, что приложение перезапустили
 PORT = 8765
-APP = "6.6"                 # версия приложения: по ней узнаём, что в фоне осталась старая копия
+APP = "6.7"                 # версия приложения: по ней узнаём, что в фоне осталась старая копия
 PY = os.path.join(ROOT, "yolo-env", "Scripts", "python.exe")
 if not os.path.exists(PY):
     PY = sys.executable.replace("pythonw.exe", "python.exe")
@@ -49,7 +53,8 @@ VERSION_INFO = {
     "v6.3": "Видит здоровье числом: на последних 1000 отходит лечиться; новый боец Джеки",
     "v6.4": "Видит кубики усиления и собирает их; Гас со щитом; бойцы разложены по классам",
     "v6.5": "Меню без остановок: нет «Играть снова» - сам выходит в лобби и жмёт Играть",
-    "v6.6": "Гас: целится во врагов, держит дистанцию, не бьёт стены, щит на себя; меню: поднятая рука, серая кнопка, подарки (самая новая)",
+    "v6.6": "Гас: целится во врагов, держит дистанцию, не бьёт стены, щит на себя; меню: поднятая рука, серая кнопка, подарки",
+    "v6.7": "Командир с целями: «запушь прайм на Гасе» - сам выбирает бойца, играет до 1000 и пишет отчёт (самая новая)",
 }
 # семь классов бойцов, как в игре. Новый боец: положить presets/<id>.json и вписать сюда его класс
 CLASSES = [("assassin", "Убийцы"), ("tank", "Танки"), ("marksman", "Снайперы"), ("damage", "Дамаг-диллеры"),
@@ -155,7 +160,108 @@ class Proc:
         return True, "остановлен (принудительно)"
 
 
-BOT, CMD = Proc("bot"), Proc("commander")
+BOT, CMD, GOAL = Proc("bot"), Proc("commander"), Proc("goal")
+
+
+# ---------------- цели командира (goals.py, foreman.py) ----------------
+def newest_version():
+    v = [os.path.basename(d) for d in glob.glob(os.path.join(ROOT, "versions", "v*")) if os.path.isdir(d)]
+    return max(v, key=lambda x: [int(n) for n in re.findall(r"\d+", x)], default="")
+
+
+def my_brawlers():
+    ids = [os.path.splitext(os.path.basename(p))[0] for p in sorted(glob.glob(os.path.join(ROOT, "presets", "*.json")))]
+    return {b: BRAWLER_NAMES.get(b, b) for b in ids}
+
+
+def goal_run():
+    """Запустить исполнителя активной цели."""
+    d = goals.load()
+    g = d["active"]
+    if not g or GOAL.running():
+        return
+    yolo = sorted(os.path.basename(p) for p in glob.glob(os.path.join(ROOT, "models", "*.pt")))
+    g.update(status="start", why=None, version=newest_version(), yolo=yolo[-1] if yolo else "")
+    goals.save(d)
+    goals.clear_ask()
+    GOAL.start([os.path.join(ROOT, "foreman.py")], info=g["brawler"])
+
+
+def goal_propose(who, target, note=""):
+    names, d = my_brawlers(), goals.load()
+    who = [b for b in who if b in names]
+    if not who:
+        return "Этого бойца я пока не умею. Сейчас умею: " + ", ".join(names.values()) + ". Новых научусь заводить в v6.9."
+    if not 1 <= target <= 3000:
+        return "Не понял, до скольки кубков играть. Напиши, например: «запушь Гаса до 1000»."
+    new = [goals.new_goal(b, target) for b in who]
+    label = ", ".join(names[b] for b in who)
+    if d["active"] and d["active"]["status"] != "proposed":
+        have = {(q["brawler"], q["target"]) for q in d["queue"] + [d["active"]]}
+        new = [n for n in new if (n["brawler"], n["target"]) not in have]
+        d["queue"] += new
+        goals.save(d)
+        return f"Добавил в очередь: {label}, до {target} кубков." if new else "Такая цель уже есть."
+    d["active"], d["queue"] = new[0], new[1:]
+    goals.save(d)
+    prime = " (прайм)" if target == goals.PRIME else ""
+    return (f"План: {label}, до {target} кубков{prime}.\n1. Доиграю текущий матч и выйду в лобби.\n2. Выберу бойца и прочитаю его кубки.\n"
+            f"3. Буду играть столкновение, пока не наберу {target}.\n4. Проверю число в лобби и напишу отчёт.\n"
+            f"Ничего не покупаю и не улучшаю.{note} Мышь и клавиатуру во время игры не трогай.\nНачинаю?")
+
+
+def goal_control(cmd, text=""):
+    """yes / no / pause / resume / cancel / status -> ответ в чат или None (не про цели)."""
+    d = goals.load()
+    g, names = d["active"], my_brawlers()
+    if cmd == "status":
+        return goals.describe(d, names)
+    if not g:
+        return None
+    if cmd == "yes" and g["status"] == "proposed" or cmd == "resume" and g["status"] in ("paused", "proposed"):
+        if re.search(r"боец\s+выбран|уже\s+выбр", text.lower()):
+            g["selected"] = True
+            goals.save(d)
+        goal_run()
+        return f"Начинаю: {names.get(g['brawler'], g['brawler'])}, {g['target']} кубков. Буду писать сюда, как идут дела."
+    if cmd == "no" and g["status"] == "proposed" or cmd == "cancel" and not GOAL.running():
+        d["active"], d["queue"] = None, []
+        goals.save(d)
+        return "Хорошо, цель снял."
+    if cmd in ("pause", "cancel") and GOAL.running():
+        goals.ask_stop(cmd)
+        return "Понял. Доиграю матч (чтобы не терять кубки) и остановлюсь."
+    if cmd == "resume":
+        return "Я и так играю. " + goals.describe(d, names)
+    if cmd == "pause":
+        return "Цель и так на паузе."
+    return None
+
+
+def goal_chat(message):
+    m = goals.parse(message, my_brawlers(), BRAWLER_CLASS)
+    if not m:
+        return None
+    if m["cmd"] != "goal":
+        return goal_control(m["cmd"], message)
+    note = " Прокачивать бойцов научусь в v6.8, пока играю на том уровне, что есть." if m["upgrade"] else ""
+    return goal_propose(m["brawlers"], m["target"], note)
+
+
+def goal_state():
+    d = goals.load()
+    g = d["active"]
+    return {"active": None if not g else dict(g, name=my_brawlers().get(g["brawler"], g["brawler"]), sum=goals.summary(g)), "queue": d["queue"],
+            "news": d["news"][-10:], "running": GOAL.running(), "text": goals.describe(d, my_brawlers())}
+
+
+def goal_after_restart():
+    """Приложение закрывали посреди цели - ставим её на паузу: само без спроса клавиатуру не займёт."""
+    d = goals.load()
+    if d["active"] and d["active"]["status"] in goals.RUN + ("stopping",):
+        d["active"].update(status="paused", why="приложение перезапускалось", selected=False)
+        goals.news(d, "Приложение перезапускалось, цель на паузе. Напиши «продолжи», и я пойду дальше.")
+        goals.save(d)
 
 
 # ---------------- командир: сервер моделей ----------------
@@ -207,7 +313,8 @@ CHAT_SYSTEM = """Ты - командир бота для Brawl Stars (одино
 Если менять ничего не нужно - JSON не пиши.
 У тебя есть РУКИ: ты можешь нажимать в игре (в меню, не в бою). Если владелец просит что-то сделать в игре
 (зайти в почту, забрать награду, выбрать бойца, посмотреть задания), добавь в конце строку JSON
-{"do": "что сделать, одной фразой"}. Покупки, магазин, гемы и улучшения руками делать нельзя - скажи об этом."""
+{"do": "что сделать, одной фразой"}.
+Если владелец ставит цель набрать кубки на бойце, добавь в конце {"goal": {"brawler": "BRAWLERS", "cups": 1000}}. Прайм - это 1000 кубков. Покупки, магазин, гемы и улучшения руками делать нельзя - скажи об этом."""
 
 
 def clamp(params):
@@ -249,6 +356,9 @@ def look_test(ver, model):
 
 
 def chat(history, message):
+    reply = goal_chat(message)           # цели и ответы про них - без модели: сразу и без ошибок
+    if reply:
+        return reply, {}
     cfg = jload(CFG, {})
     status = jload(os.path.join(ROOT, "status.json"), {})
     results = jlines(os.path.join(ROOT, "results.jsonl"))[-10:]
@@ -258,8 +368,8 @@ def chat(history, message):
            f"Сейчас: {json.dumps(status, ensure_ascii=False)}\n"
            f"Места в последних матчах: {[r.get('place') for r in results]}\n"
            f"Последние матчи: {json.dumps(matches, ensure_ascii=False)}\n"
-           f"Обучение: {json.dumps(brief_learning(), ensure_ascii=False)}")
-    msgs = [{"role": "system", "content": CHAT_SYSTEM.replace("BOUNDS", json.dumps(BOUNDS)) + "\n\nДанные:\n" + ctx}]
+           f"Обучение: {json.dumps(brief_learning(), ensure_ascii=False)}\nЦель: {goals.describe(goals.load(), my_brawlers())}")
+    msgs = [{"role": "system", "content": CHAT_SYSTEM.replace("BOUNDS", json.dumps(BOUNDS)).replace("BRAWLERS", "|".join(my_brawlers())) + "\n\nДанные:\n" + ctx}]
     for h in history[-10:]:
         if h.get("role") in ("user", "assistant") and isinstance(h.get("content"), str):
             msgs.append({"role": h["role"], "content": h["content"]})
@@ -272,6 +382,9 @@ def chat(history, message):
     if m:
         try:
             j = json.loads(m.group(0))
+            if isinstance(j.get("goal"), dict) and not GOAL.running():
+                plan = goal_propose([str(j["goal"].get("brawler"))], int(j["goal"].get("cups") or goals.PRIME))
+                return (reply.replace(m.group(0), "").strip() + "\n\n" + plan).strip(), {}
             changes = clamp(j.get("params"))
             if j.get("mode") in MODES and j.get("mode") != cfg.get("mode"):
                 changes["mode"] = j["mode"]
@@ -334,7 +447,7 @@ def state():
     base, model, key = cmd_settings()
     vers = sorted(os.path.basename(d) for d in glob.glob(os.path.join(ROOT, "versions", "*")) if os.path.isdir(d))
     return {
-        "app": APP,
+        "app": APP, "boot": BOOT,
         "bot": {"running": BOT.running(), "info": BOT.info, "since": BOT.started},
         "commander": {"running": CMD.running(), "since": CMD.started},
         "status": jload(os.path.join(ROOT, "status.json"), {}),
@@ -393,6 +506,8 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200, state())
             if path == "/api/learning":
                 return self._send(200, learning())
+            if path == "/api/goal":
+                return self._send(200, goal_state())
             if path == "/api/stats":
                 return self._send(200, stats())
             if path == "/api/logs":
@@ -425,7 +540,11 @@ class H(BaseHTTPRequestHandler):
                     env["BS_MODEL"] = os.path.join(ROOT, "models", os.path.basename(req["yolo"]))
                 ok, msg = BOT.start([script], env, info=f"{ver}, {req.get('yolo') or 'bs_v1.pt'}")
                 return self._send(200, {"ok": ok, "msg": msg})
+            if path == "/api/goal":
+                return self._send(200, {"reply": goal_control(str(req.get("cmd"))) or "Сейчас цели нет."})
             if path == "/api/bot/stop":
+                if req.get("by") != "goal" and GOAL.running():
+                    goals.ask_stop("pause")                # выключили руками - значит, и цель на паузу
                 ok, msg = BOT.stop(graceful_key=0x78)
                 return self._send(200, {"ok": ok, "msg": msg})
             if path == "/api/commander/start":
@@ -505,7 +624,7 @@ def watch_update(srv, born):
     while True:
         time.sleep(3)
         try:
-            if os.path.getmtime(__file__) > born and not BOT.running() and not CMD.running():
+            if os.path.getmtime(__file__) > born and not BOT.running() and not CMD.running() and not GOAL.running():
                 time.sleep(2)                                      # дождаться, пока файл допишется
                 with open(__file__, encoding="utf-8") as f:
                     compile(f.read(), __file__, "exec")            # битый файл не запускаем
@@ -566,6 +685,7 @@ def main():
         if "--no-window" not in sys.argv:
             open_window()
         return
+    goal_after_restart()
     threading.Thread(target=watch_update, args=(srv, born), daemon=True).start()
     if "--no-window" not in sys.argv:
         threading.Timer(0.5, open_window).start()

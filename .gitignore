@@ -33,3 +33,8 @@ hands_*.json*
 commander_alive.json
 commander_state.json
 chat_busy.json
+goals.json
+lobby.json
+goal_cmd.json
+requests/
+app_goal_out.txt

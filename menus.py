@@ -22,6 +22,7 @@
     в новые бои не заходим (значит, бот не может играть, и нечего портить бои другим и терять кубки).
 Итоги матча: место, кубки бойца и всего на аккаунте -> results.jsonl. Если боец не погиб, а место не
 прочиталось, это 1 место ("guess": true), снимок таких итогов остаётся в debug/places/.
+* цель командира (goals.py): набрали нужные кубки или попросили остановиться - новый бой не начинаем.
 Нажатия сохраняются в debug/menus/ (только за последний матч), незнакомые экраны - в debug/unknown/
 (хранятся последние 40 - по ним можно добавить новые кнопки).
 """
@@ -33,6 +34,8 @@ import time
 
 import cv2
 import numpy as np
+
+import goals
 
 ROOT = os.environ.get("BS_ROOT") or os.path.dirname(os.path.abspath(__file__))
 TPL_DIR = os.path.join(ROOT, "templates")
@@ -75,7 +78,13 @@ def make_ocr():
     except Exception:
         pass
     from rapidocr_onnxruntime import RapidOCR
-    return RapidOCR()
+    eng = RapidOCR()
+    # распознаватель умеет переворачивать строки и иногда переворачивает нормальные: «931/1000» -> «000L/LE6».
+    # В игре перевёрнутых надписей нет - выключаем
+    for a in ("use_cls", "use_angle_cls"):
+        if hasattr(eng, a):
+            setattr(eng, a, False)
+    return eng
 
 
 def parse_place(text):
@@ -96,6 +105,55 @@ def parse_trophies(text):
     if not m or int(m.group(1)) > int(m.group(2)):
         return None
     return int(m.group(1))
+
+
+def lobby_cups(nav, img):
+    """Кубки выбранного бойца в лобби (число над ним) или None. Оставляем только белый цвет: иначе OCR
+    принимает значок кубка за цифру («408» -> «2408»). Цифры считаем и по картинке: OCR иногда теряет последнюю
+    («930» -> «93»), такое чтение не берём. Правее числа стоит уровень силы - это другая группа цифр."""
+    c = cv2.resize(img[140:225, 700:1300], None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+    h = cv2.cvtColor(c, cv2.COLOR_BGR2HSV)
+    m = ((h[:, :, 1] < 70) & (h[:, :, 2] > 170)).astype(np.uint8)
+    eng = nav._ocr_engine()
+    rec = getattr(eng, "text_recognizer", None) or getattr(eng, "text_rec", None)
+    if rec is None:
+        return None
+    n, _, st, _ = cv2.connectedComponentsWithStats(m)
+    dig = sorted((int(x), int(y), int(w), int(hh)) for x, y, w, hh, ar in st[1:n] if 36 <= hh <= 72 and 8 <= w <= 50 and ar > 0.25 * w * hh)
+    groups = []                                    # цифры одного числа стоят вплотную и на одной высоте
+    for d in dig:
+        if groups and d[0] - (groups[-1][-1][0] + groups[-1][-1][2]) < 24 and abs(d[1] - groups[-1][-1][1]) < 10 and abs(d[3] - groups[-1][-1][3]) < 10:
+            groups[-1].append(d)
+        else:
+            groups.append([d])
+    for g in groups:
+        if len(g) > 4:
+            continue
+        x1, y1 = max(0, g[0][0] - 24), max(0, min(d[1] for d in g) - 24)
+        x2, y2 = g[-1][0] + g[-1][2] + 24, max(d[1] + d[3] for d in g) + 24
+        part = np.zeros_like(m)
+        for d in g:
+            part[d[1]:d[1] + d[3], d[0]:d[0] + d[2]] = m[d[1]:d[1] + d[3], d[0]:d[0] + d[2]]
+        part = cv2.copyMakeBorder(cv2.cvtColor(255 - part[y1:y2, x1:x2] * 255, cv2.COLOR_GRAY2BGR), 0, 0, 10, 10, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+        votes = {}
+        thin = cv2.dilate(part, np.ones((3, 3), np.uint8))      # буквы чёрные: расширяем белое - цифры тоньше, просветы шире
+        for pic, k in ((part, 1.0), (part, 0.7), (part, 1.5), (thin, 1.0), (thin, 0.7), (part, 0.5)):
+            if votes and max(votes.values()) >= 2:
+                break
+            pic = cv2.resize(pic, None, fx=k, fy=k, interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC)
+            try:                                    # место числа уже знаем: читаем вырезку целиком, без поиска текста
+                res = rec([pic])[0]
+                t = str(res[0][0]).strip() if res else ""
+            except Exception:
+                return None
+            if re.fullmatch(r"\d{1,4}", t) and len(t) == len(g):
+                votes[int(t)] = votes.get(int(t), 0) + 1
+        if votes:
+            v = max(votes, key=votes.get)
+            # первое же число слева - кубки; одинокое маленькое может быть уровнем силы (1-11)
+            return v if len(groups) > 1 or v > 11 else None
+    return None
+
 
 # имя: (файл шаблона, область поиска x1,y1,x2,y2 в координатах 1920x1080, куда нажимать)
 SCREENS = {
@@ -167,6 +225,7 @@ class MenuNavigator:
         self.asked = 0.0             # когда последний раз звали командира
         self.gift_t = 0.0            # когда последний раз видели экран с подарком
         self.gift_taps, self.gift_look = 0, 0.0
+        self.cups_t, self.hold_t = 0.0, 0.0      # кубки в лобби и остановка на цели (goals.py)
         self.ready_tries = 0     # когда последний раз видели экран итогов (после него «Назад» можно)
         os.makedirs(DBG_DIR, exist_ok=True)
 
@@ -467,6 +526,23 @@ class MenuNavigator:
         import hands
         return hands.locked()
 
+    def goal_hold(self, now, margin=0):
+        """Цель достигнута или попросили остановиться: в новый бой не идём, дальше действует foreman.py."""
+        why = goals.hold(margin)
+        if why and now - self.hold_t > 60:
+            self.hold_t = now
+            self.log(f"ЦЕЛЬ: {why} - новый бой не начинаю")
+        return why
+
+    def note_lobby(self, img, now):
+        """Один раз за заход в лобби записать кубки бойца ."""
+        if now - self.cups_t < 30:
+            return
+        c = lobby_cups(self, img)
+        if c is not None:                      # ошибку чтения отсеет goals.estimate: число должно сходиться со счётом
+            self.cups_t = now
+            goals.jsave(goals.LOBBY, {"t": now, "cups": c, "brawler": self.brawler_fn()})
+
     # ---------- один шаг (вызывать раз в 1-2 с, когда боя нет) ----------
     def step(self):
         img = self.screenshot()
@@ -481,7 +557,7 @@ class MenuNavigator:
                 screen, score = "play_again", 1.0
             elif color == "gray" or screen is None:
                 screen, score = "result_next", 1.0
-        if color == "yellow" and self.again_taps == 0 and now - self.last_tap > 2 and not self.too_many_kicks(now) and not self._locked():
+        if color == "yellow" and self.again_taps == 0 and now - self.last_tap > 2 and not self.goal_hold(now, 12) and not self.too_many_kicks(now) and not self._locked():
             # напарник ждёт, а отсчёт идёт: сначала нажимаем, итоги читаем с этого же снимка
             self.again_taps, self.again_t = 1, now
             self.tap(*SCREENS["play_again"][2], "play_again", img)
@@ -500,6 +576,10 @@ class MenuNavigator:
         if hands.locked():                    # командир сейчас нажимает сам - не мешаем
             self.unknown_since = None
             return "commander"
+        if screen == "lobby" and not self.battle_fn():
+            self.note_lobby(img, now)
+        if screen in (None, "lobby") and not self.battle_fn() and self.goal_hold(now):
+            return "goal"
         if screen in (None, "lobby") and not self.battle_fn() and self.handle_ready(img, now):
             if screen != self.last_screen or self.last_screen != "team_ready":
                 self.last_screen = "team_ready"
@@ -548,6 +628,8 @@ class MenuNavigator:
             wait = LOBBY_RETAP                 # нажали «ИГРАТЬ», а лобби осталось - ждём команду, не дёргаем
         if screen in ("lobby", "play_again") and self.too_many_kicks(now):
             return screen
+        if screen in ("lobby", "play_again") and self.goal_hold(now):
+            return "goal"
         if screen == "play_again" and self.again_taps >= (2 if team else 3) and now - self.again_t > (15 if team else 11):
             if now - self.last_tap > 3:            # кнопка есть, но не работает - выходим в лобби и играем оттуда
                 self.log("МЕНЮ: «ИГРАТЬ СНОВА» не срабатывает - выхожу в лобби")
