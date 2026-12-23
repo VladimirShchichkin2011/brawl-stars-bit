@@ -100,6 +100,9 @@ class HpReader:
                 continue                                    # к числу прилип край полоски
             if full and frac is not None and abs(v / full - frac) < 0.12:
                 return v, full
+            if full and frac is not None and v < 1000 and frac > 0.12 and any(
+                    abs(v * k_ / full - frac) < 0.12 for k_ in (10, 100)):
+                continue                                    # потерялась последняя цифра: 2209 прочитали как 220
             if n and abs(R[n - 1][1] - v) <= 0.35 * max(v, R[n - 1][1], 400) and (frac is None or full is None or frac < 0.35):
                 return v, full                              # полоски не видно или она почти пустая
         return None, full
