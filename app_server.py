@@ -20,12 +20,13 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import agent
+import cardnames
 import goals
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 BOOT = uuid.uuid4().hex      # по нему foreman.py замечает, что приложение перезапустили
 PORT = 8765
-APP = "6.7.4"                 # версия приложения: по ней узнаём, что в фоне осталась старая копия
+APP = "6.8"                 # версия приложения: по ней узнаём, что в фоне осталась старая копия
 PY = os.path.join(ROOT, "yolo-env", "Scripts", "python.exe")
 if not os.path.exists(PY):
     PY = sys.executable.replace("pythonw.exe", "python.exe")
@@ -59,7 +60,8 @@ VERSION_INFO = {
     "v6.7.1": "Командир - настоящий ИИ: сам решает и пользуется инструментами; выбор бойца проверяет по экрану; понимает прайм",
     "v6.7.2": "Гас: меньше бьёт в стены и дёргается, не идёт к врагу за кубиком, уходит от невидимых врагов, не мечется в газу",
     "v6.7.3": "Доламывает начатый ящик, добивает раненого, а не меняет цель; правильно видит здоровье под щитом",
-    "v6.7.4": "Новый танк Булл: дробовик в упор, супер-рывок к врагу, на добивание и для побега (самая новая)",
+    "v6.7.4": "Новый танк Булл: дробовик в упор, супер-рывок к врагу, на добивание и для побега",
+    "v6.8": "Командир выбирает любого бойца игры: сам читает имена на карточках, листает список и проверяет выбор (самая новая)",
 }
 # семь классов бойцов, как в игре. Новый боец: положить presets/<id>.json и вписать сюда его класс
 CLASSES = [("assassin", "Убийцы"), ("tank", "Танки"), ("marksman", "Снайперы"), ("damage", "Дамаг-диллеры"),
@@ -252,19 +254,22 @@ def class_names():
 def mentioned(text):
     """Каких бойцов назвал владелец: по имени, по классу («на каждом танке») или всех сразу."""
     t, names = text.lower().replace("ё", "е"), my_brawlers()
-    who = [b for b in names if re.search(goals.ALIASES.get(b, r"\b" + re.escape(names[b].lower())), t)]
+    who = cardnames.mentioned(text)                  # любой боец игры, не только те, кем умеем играть
     for c, rx in goals.CLASS_WORDS.items():
         if re.search(rx, t):
-            who += [b for b in names if BRAWLER_CLASS.get(b) == c]
-    if re.search(r"\bвсех\b|кажд(ом|ого|ый) бойц|все(м|х)? бойц", t):
+            who += [b for b in names if BRAWLER_CLASS.get(b) == c and b not in who]
+    if not any(re.search(rx, t) for rx in goals.CLASS_WORDS.values()) and re.search(r"\bвсех\b|кажд(ом|ого|ый) бойц|все(м|х)? бойц", t):
         who = list(names)
     return who
 
 
 def foreman_once(*args, timeout=240):
     """Разовое дело исполнителя: выбрать бойца или посмотреть на экран. Ответ - JSON последней строкой."""
-    r = subprocess.run([PY, os.path.join(ROOT, "foreman.py"), *args], cwd=ROOT, capture_output=True, timeout=timeout,
-                       env=dict(os.environ, BS_ROOT=ROOT, PYTHONIOENCODING="utf-8"), creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0)
+    try:
+        r = subprocess.run([PY, os.path.join(ROOT, "foreman.py"), *args], cwd=ROOT, capture_output=True, timeout=timeout,
+                           env=dict(os.environ, BS_ROOT=ROOT, PYTHONIOENCODING="utf-8"), creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": f"не уложился в {timeout} секунд и остановился. Боец мог остаться прежним, посмотри на экран игры"}
     lines = r.stdout.decode("utf-8", "replace").strip().splitlines()
     try:
         return json.loads(lines[-1])
@@ -303,10 +308,12 @@ def tool_push(a):
 def tool_select(a):
     if GOAL.running():
         return {"ok": False, "error": "сейчас выполняется цель, боец занят. Сначала поставь её на паузу"}
-    r = foreman_once("--select", a["brawler"])
+    r = foreman_once("--select", a["brawler"], timeout=420)
     if r.get("ok"):
-        n = my_brawlers()[a["brawler"]]
-        r["text"] = f"боец {n} выбран и проверен по экрану лобби, кубков {r['cups']}" + (", прайм у него уже есть (кубки идут заново)" if r.get("prime") else "")
+        n = cardnames.ALL.get(a["brawler"], a["brawler"])
+        r["text"] = f"боец {n} выбран в игре и проверен по экрану" + (f", кубков {r['cups']}" if r.get("cups") is not None else "") + (", прайм у него уже есть (кубки идут заново)" if r.get("prime") else "")
+    if r.get("ok") and not r.get("plays"):
+        r["text"] += ". Играть за него бот пока не умеет: нет настроек боя, поэтому запускать бота с ним не стоит. Скажи об этом владельцу"
     return r
 
 
@@ -497,7 +504,7 @@ def look_test(ver, model):
 def chat(history, message):
     """Сообщение владельца -> ответ модели. Все действия - через инструменты, их видно в applied."""
     LAST["message"] = message
-    ag = agent.Agent(lambda m: llm_chat(m), AGENT_TOOLS, my_brawlers(), class_names(), mentioned, agent_state, agent_log)
+    ag = agent.Agent(lambda m: llm_chat(m), AGENT_TOOLS, my_brawlers(), class_names(), mentioned, agent_state, agent_log, everyone=cardnames.ALL)
     try:
         reply, did = ag.run(history, message)
     except RuntimeError as e:

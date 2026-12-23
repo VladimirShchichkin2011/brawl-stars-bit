@@ -1,4 +1,4 @@
-"""Командир-агент (v6.7.1): модель читает сообщение владельца, сама решает, что делать, и вызывает инструменты.
+"""Командир-агент (v6.8): модель читает сообщение владельца, сама решает, что делать, и вызывает инструменты.
 
 Кто за что отвечает:
   * МОДЕЛЬ понимает просьбу, выбирает инструмент, читает его результат и отвечает своими словами;
@@ -20,14 +20,14 @@ SYSTEM = """Ты - командир бота для игры Brawl Stars. Вла
 
 Инструменты:
 - push: набрать кубки на бойце (сам выберет бойца в игре, запустит бота и доведёт до конца). args: {"brawler": id, "cups": число, по умолчанию 1000}. Назвали несколько бойцов или класс - вызови по разу для каждого.
-- select_brawler: выбрать (поставить, сменить, переключить, «настроить на») бойца в игре, без боёв. args: {"brawler": id}
+- select_brawler: выбрать (поставить, сменить, переключить, «настроить на») бойца в игре, без боёв. ЛЮБОГО бойца игры, не только из списка ниже. args: {"brawler": id или имя по-русски}
 - goal: управлять текущей целью. args: {"action": "pause" | "resume" | "cancel"}
 - status: подробная статистика: места, победы, кубки за час и за день. args: {}
 - look: что сейчас на экране игры. args: {}
 - style: только манера игры (агрессивнее, осторожнее, ломать ящики). К выбору бойца отношения не имеет. args: {"mode": "aggressive" | "defensive" | "farm" | "auto"}
 - menu: другое дело в меню игры (почта, задания, бесплатная награда). args: {"task": "что сделать"}
 
-Бойцы (id - имя, класс): BRAWLERS. Других ты пока не умеешь - так и скажи.
+Играть и набирать кубки (push) ты умеешь только этими бойцами (id - имя, класс): BRAWLERS. Остальных можешь только выбрать в игре.
 Чего пока нет: прокачка, покупки, сборки, новые бойцы, другие режимы кроме столкновения. Просят - честно скажи, что пока не умеешь, и сделай то, что можешь.
 
 Правила:
@@ -40,6 +40,7 @@ SYSTEM = """Ты - командир бота для игры Brawl Stars. Вла
 Примеры:
 Владелец: «поставь эдгара» -> {"say": "", "tool": "select_brawler", "args": {"brawler": "edgar"}}
 Владелец: «настрой бойца на шелли, а то там кто-то другой» -> {"say": "", "tool": "select_brawler", "args": {"brawler": "shelly"}}
+Владелец: «поменяй бойца на Леона» -> {"say": "", "tool": "select_brawler", "args": {"brawler": "Леон"}}
 Владелец: «играй злее» -> {"say": "", "tool": "style", "args": {"mode": "aggressive"}}
 Владелец: «как успехи?» -> {"say": "", "tool": "status", "args": {}}
 Владелец: «запушишь мне прайм на шелли?» -> {"say": "", "tool": "push", "args": {"brawler": "shelly", "cups": 1000}}
@@ -83,8 +84,10 @@ def numbers(t):
 
 
 class Agent:
-    """llm(messages) -> текст; tools: {имя: функция(args) -> dict}; brawlers: {id: имя}; mentioned(текст) -> [id бойцов]."""
-    def __init__(self, llm, tools, brawlers, classes, mentioned, state, log=lambda r: None):
+    """llm(messages) -> текст; tools: {имя: функция(args) -> dict}; brawlers: {id: имя}; mentioned(текст) -> [id бойцов].
+    brawlers - кем бот умеет играть, everyone - все бойцы игры."""
+    def __init__(self, llm, tools, brawlers, classes, mentioned, state, log=lambda r: None, everyone=None):
+        self.names = {**(everyone or {}), **brawlers}
         self.llm, self.tools, self.brawlers, self.classes = llm, tools, brawlers, classes
         self.mentioned, self.state, self.log = mentioned, state, log
 
@@ -98,21 +101,30 @@ class Agent:
             return f"нет инструмента «{tool}», есть только: {', '.join(TOOLS)}"
         if tool in ("push", "select_brawler"):
             b = str(args.get("brawler") or "").strip().lower()
-            b = next((k for k, n in self.brawlers.items() if b in (k, n.lower())), b)
-            if b not in self.brawlers:
-                return f"бойца «{args.get('brawler')}» я не умею. Умею: {', '.join(self.brawlers.values())}"
+            b = next((k for k, n in self.names.items() if b in (k, n.lower())), b)
+            if b not in self.names:                    # «булла», «Bulla», «leonа»: понимаем и с ошибками
+                near = self.mentioned(b) or self.mentioned(message)
+                if len(near) != 1:
+                    return f"бойца «{args.get('brawler')}» в игре нет. Переспроси владельца, кого он имел в виду"
+                b = near[0]
+            now = self.mentioned(message)
+            if len(now) == 1 and b != now[0]:          # назвал одного, а модель взяла другого - верим владельцу
+                b = now[0]
+            if tool == "push" and b not in self.brawlers:
+                return (f"играть за бойца {self.names[b]} ты пока не умеешь: для него нет настроек боя. Кубки набирать можешь только на: "
+                        f"{', '.join(self.brawlers.values())}. Скажи это и предложи просто выбрать его в игре")
             if b not in self.mentioned(said):
-                return f"владелец не называл бойца {self.brawlers[b]}. Вызывай только того, кого он назвал, или спроси, кого он имел в виду"
+                return f"владелец не называл бойца {self.names[b]}. Вызывай только того, кого он назвал, или спроси, кого он имел в виду"
             args["brawler"] = b
         if tool == "style" and self.mentioned(message) and not STYLE.search(message):
-            n = ", ".join(self.brawlers[b] for b in self.mentioned(message))
+            n = ", ".join(self.names[b] for b in self.mentioned(message))
             return f"владелец говорит о бойце ({n}), а не о манере игры. Выбрать бойца - select_brawler, набрать кубки - push"
         return None
 
     def left(self, done, message):
         """Кого из названных в этом сообщении ещё не поставили в цель."""
         have = {a.get("brawler") for t, a, r in done if t == "push"}
-        return [b for b in self.mentioned(message) if b not in have] if have else []
+        return [b for b in self.mentioned(message) if b not in have and b in self.brawlers] if have else []
 
     def run(self, history, message):
         """-> (ответ владельцу, [(инструмент, аргументы, результат)])"""
