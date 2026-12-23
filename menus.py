@@ -3,7 +3,10 @@
 Смотрит через ADB (скриншот устройства 1920x1080), нажимает тоже через ADB (input tap),
 поэтому мышь и фокус окна не нужны. Нажимает ТОЛЬКО известные безопасные кнопки:
   * лобби:          ИГРАТЬ
-  * итоги матча:    ИГРАТЬ СНОВА
+  * итоги матча:    ИГРАТЬ СНОВА; нет её или не срабатывает (3 нажатия, 12 с) - синяя кнопка справа внизу
+                    («ДАЛЕЕ», потом «ВЫЙТИ»), и из лобби - снова ИГРАТЬ
+  * окна сразу после матча (награды, новости): «ПРОДОЛЖИТЬ», «ЗАБРАТЬ», «ПОНЯТНО», «ЗАКРЫТЬ»... Покупки,
+    цены и магазин не нажимаются никогда (проверка hands.check_tap)
   * подбор игроков: ничего (ждём; красную «Выйти» не трогаем)
   * незнакомый экран дольше 12 с СРАЗУ ПОСЛЕ МАТЧА: кнопка «Назад» Android (закрывает окна/итоги),
     не больше 3 раз подряд. В лобби «Назад» не жмём - в команде это может выкинуть из неё.
@@ -33,7 +36,7 @@ TPL_DIR = os.path.join(ROOT, "templates")
 DBG_DIR = os.path.join(ROOT, "debug", "menus")
 PLACE_DIR = os.path.join(ROOT, "debug", "places")     # итоги, где место не прочиталось
 UNK_DIR = os.path.join(ROOT, "debug", "unknown")      # незнакомые экраны - не удаляются после матча
-RESULT_SCREENS = ("play_again", "result_exit", "spectator_exit")
+RESULT_SCREENS = ("play_again", "result_exit", "result_next", "spectator_exit")
 _CYR = str.maketrans("отвбгОТВБГ", "otb6rOTB6R")
 READY_RE = re.compile(r"otob")                          # «ГОТОВО» (OCR читает как rOTOBO)
 READY_BOX = (860, 760, 1920, 1080)                      # где искать кнопку (координаты 1920x1080)
@@ -99,7 +102,11 @@ SCREENS = {
     "result_exit": ("result_exit.png", (1400, 880, 1920, 1080), (1693, 995)),  # итоги без «ИГРАТЬ СНОВА»: «ВЫЙТИ» в лобби
     "spectator_exit": ("spectator_exit.png", (820, 920, 1100, 1060), (957, 995)),  # погиб, смотрим чужой бой: «Выйти»
 }
-MENU_SCREENS = set(SCREENS)
+NEXT_POS = (1693, 995)                                  # синяя кнопка справа внизу на итогах: «ДАЛЕЕ» / «ВЫЙТИ»
+MENU_SCREENS = set(SCREENS) | {"result_next"}
+AFTER_MATCH = 180.0                                     # столько секунд после боя ищем кнопки итогов и окон
+# что можно нажать в окне после матча (сравниваем с допуском на ошибки OCR, вся надпись целиком)
+POPUP_WORDS = ["продолжить", "далее", "забрать", "получить", "пропустить", "понятно", "закрыть", "позже", "хорошо", "принять"]
 # если на экране видно несколько кнопок - какую считать главной
 PRIORITY = ["play_again", "lobby", "spectator_exit", "matchmaking", "result_exit"]          # на любом из них клавиатуру трогать НЕЛЬЗЯ
 THRESH = 0.72
@@ -146,6 +153,9 @@ class MenuNavigator:
         self.mem = None              # проверенные нажатия, которым научил командир (hands.Memory)
         self.mem_try = None          # (запись, снимок, когда нажали) - ждём, помогло ли
         self.mem_used = 0
+        self.last_battle_t = 0.0     # когда последний раз шёл бой
+        self.again_taps, self.again_t = 0, 0.0      # сколько раз и с какого времени жмём «ИГРАТЬ СНОВА» на этом экране
+        self.popups, self.last_popup_look = 0, 0.0
         self.asked = 0.0             # когда последний раз звали командира
         self.ready_tries = 0     # когда последний раз видели экран итогов (после него «Назад» можно)
         os.makedirs(DBG_DIR, exist_ok=True)
@@ -319,6 +329,42 @@ class MenuNavigator:
                 return name, scores[name]
         return None, max(scores.values(), default=0.0)
 
+    # ---------- итоги без «ИГРАТЬ СНОВА» и окна после матча ----------
+    def after_match(self, now):
+        return now - max(self.last_result_t, self.last_battle_t) < AFTER_MATCH
+
+    def next_button(self, img):
+        """Синяя кнопка справа внизу («ДАЛЕЕ», «ВЫЙТИ», «ПРОДОЛЖИТЬ»): ровный синий цвет и белая надпись на нём."""
+        c = cv2.cvtColor(img[950:1040:3, 1560:1830:3], cv2.COLOR_BGR2HSV).reshape(-1, 3)
+        if not len(c):
+            return False
+        blue = float(((c[:, 0] > 100) & (c[:, 0] < 113) & (c[:, 1] > 150) & (c[:, 2] > 170)).mean())
+        if not 0.5 < blue < 0.93:                          # 1.0 - это просто синий фон без кнопки
+            return False
+        import hands
+        texts = [t for t, _, _ in self.read(img, (1430, 930, 1920, 1070), 1.0)]
+        return any(sum(ch.isalpha() for ch in t) >= 3 for t in texts) and not any(hands.is_forbidden(t) for t in texts)
+
+    def handle_popup(self, img, now):
+        """Окно сразу после матча: нажимаем «ПРОДОЛЖИТЬ», «ЗАБРАТЬ», «ПОНЯТНО»... True - нажали."""
+        import hands
+        if self.popups >= 8 or now - self.last_popup_look < 3 or now - self.last_tap < 2.5 or self._ocr_engine() is None:
+            return False
+        self.last_popup_look = now
+        eyes = hands.Eyes()
+        eyes.engine = self._ocr_engine()
+        texts = eyes.texts(img)
+        for t in texts:
+            sk = hands.skel(t["text"])
+            for word in POPUP_WORDS:
+                ws = hands.skel(word)
+                if abs(len(sk) - len(ws)) <= 1 and hands._dist(ws, sk) <= 0.26 and hands.check_tap(texts, t["x"], t["y"]) is None:
+                    self.popups += 1
+                    self.tap(t["x"], t["y"], "popup", img)
+                    self.log(f"МЕНЮ: окно после матча - нажал «{t['text']}»")
+                    return True
+        return False
+
     # ---------- незнакомый экран: вспомнить, чему научили, или позвать командира ----------
     def commander_alive(self):
         try:
@@ -371,6 +417,8 @@ class MenuNavigator:
             return "no_adb"
         screen, score = self.classify(img)
         now = time.time()
+        if screen is None and not self.battle_fn() and self.after_match(now) and self.next_button(img):
+            screen, score = "result_next", 1.0
         self.screen, self.screen_t = screen, now
         if screen == "spectator_exit":
             self.died = True
@@ -397,9 +445,13 @@ class MenuNavigator:
             self.last_screen = screen
         if screen is None:
             self.unknown_since = self.unknown_since or now
+            if (not self.battle_fn() and self.after_match(now) and now - self.unknown_since > 2
+                    and self.handle_popup(img, now)):
+                return "popup"
             if not self.battle_fn() and self.handle_unknown(img, now):
                 return "unknown"
-            after_match = now - self.last_result_t < 90      # «Назад» - только чтобы закрыть окна после матча
+            # «Назад» - только чтобы закрыть окна после матча: итоги уже видели или боя нет давно (а не мигнула надпись)
+            after_match = self.after_match(now) and (self.last_result_t > self.last_battle_t or now - self.last_battle_t > 25)
             if (self.allow_back and after_match and not self.battle_fn() and now - self.unknown_since > 12
                     and self.backs < 3 and now - self.last_tap > 4):
                 self.dev.keyevent(4)            # «Назад»
@@ -408,16 +460,30 @@ class MenuNavigator:
                 self.log("МЕНЮ: незнакомый экран 12 с - нажал «Назад»")
             return "unknown"
         self.unknown_since = None
-        self.backs = self.mem_used = 0
-        pos = SCREENS[screen][2]
+        if screen == "lobby":
+            self.last_result_t = now if self.after_match(now) else self.last_result_t      # из лобби вышло окно - закроем и его
+        self.backs = self.mem_used = self.popups = 0
+        if screen != "play_again":
+            self.again_taps = 0
+        pos = NEXT_POS if screen == "result_next" else SCREENS[screen][2]
         # одну и ту же кнопку жмём не чаще раза в 3 с, а если экран не меняется после 3 нажатий - раз в 15 с
         self.same = self.same + 1 if screen == self.prev_tapped else 0
         wait = 3 if self.same < 3 else 15
+        if screen == "play_again":
+            wait = 4                           # три попытки подряд, потом выходим (ниже)
         if screen == "lobby" and self.prev_tapped == "lobby":
             wait = LOBBY_RETAP                 # нажали «ИГРАТЬ», а лобби осталось - ждём команду, не дёргаем
         if screen in ("lobby", "play_again") and self.too_many_kicks(now):
             return screen
+        if screen == "play_again" and self.again_taps >= 3 and now - self.again_t > 11:
+            if now - self.last_tap > 3:            # кнопка есть, но не работает - выходим в лобби и играем оттуда
+                self.log("МЕНЮ: «ИГРАТЬ СНОВА» не срабатывает - выхожу в лобби")
+                self.tap(*NEXT_POS, "result_next", img)
+            return screen
         if pos and now - self.last_tap > wait:
+            if screen == "play_again":
+                self.again_t = now if self.again_taps == 0 else self.again_t
+                self.again_taps += 1
             self.tap(pos[0], pos[1], screen, img)
             self.prev_tapped = screen
         return screen
@@ -522,6 +588,7 @@ class MenuNavigator:
                             self.battle_since = None
                         else:
                             self.battle_since = self.battle_since or time.time()
+                            self.last_battle_t = time.time()
                         # бой идёт уже 6 с (а не мелькнул боец на экране итогов) - это новый матч
                         if self.battle_since and time.time() - self.battle_since > 6:
                             if self.place is not None:
