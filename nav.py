@@ -40,6 +40,7 @@ class Nav:
         self.cam = [0.0, 0.0]                    # мировые координаты левого верхнего угла экрана
         self.wall = np.zeros((N, N), np.float32)     # > 1 - стена, < 0 - точно пол
         self.gas = np.zeros((N, N), np.float32)      # > 1 - газ (он только наступает, поэтому помним)
+        self.gas_goal, self.gas_goal_t = None, 0.0        # выход из газа, который выбрали: (мир x, y, когда)
         self.solid = np.zeros((N, N), np.float32)    # то же, но только то, что держит пули (без воды) - для прицельной стрельбы
         self.bump = np.zeros((N, N), np.float64)     # до какого времени клетка «сюда упёрлись»
         self.bump_n = np.zeros((N, N), np.float32)   # сколько раз сюда упирались: чем больше, тем вернее, что стена
@@ -523,7 +524,22 @@ class Nav:
             return None
         need = margin * SW / CELL
         D, C = self.gas_d, self.cost
-        return self.route(feet, None, now, done=lambda i, j: D[j, i] >= need and C[j, i] < WALL, kind="газ")
+        # выбрали выход - идём к нему, а не ищем новый каждые полсекунды: в тупике из-за этого метались туда-сюда до смерти
+        g = self.gas_goal
+        if g is not None:
+            i, j = self.cell(*g[:2])
+            me = self.world(feet)
+            if now - g[2] < 3.0 and now - self.gas_goal_t < 0.6 and D[j, i] >= 0.6 * need and C[j, i] < WALL \
+                    and math.hypot(g[0] - me[0], g[1] - me[1]) > 1.2 * CELL * self.k:
+                self.gas_goal_t = now
+                a = self.route(feet, self.screen(g[:2]), now, kind="газ-цель")
+                if a is not None and self.path_ok:
+                    return a
+            self.gas_goal = None
+        a = self.route(feet, None, now, done=lambda i, j: D[j, i] >= need and C[j, i] < WALL, kind="газ")
+        if a is not None and self.path_ok and self.path:
+            self.gas_goal, self.gas_goal_t = (*self.path[-1], now), now
+        return a
 
 
 class Movers:

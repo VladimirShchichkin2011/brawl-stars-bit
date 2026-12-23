@@ -1,4 +1,4 @@
-"""Brawl Stars bot v6.7.1 (Эль Примо / Шелли / Эдгар / Джеки / Гас, правила + настройки из config.json).
+"""Brawl Stars bot v6.7.2 (Эль Примо / Шелли / Эдгар / Джеки / Гас, правила + настройки из config.json).
 
 Видит игру через YOLO (models/bs_v2.pt) + цветовую маску ядовитого газа.
 Жмёт клавиши BlueStacks: WASD, Space - атака (прицельно - правая кнопка мыши), E - супер, Shift - супер без направления, F - гаджет, Q - гиперзаряд.
@@ -10,6 +10,10 @@
   * все числа - в config.json, файл перечитывается на лету (его будет править LLM-тактик);
   * status.json (раз в секунду) и matches.jsonl (итог каждого матча) - данные для тактика.
 
+v6.7.2: бой дальника. (1) Steady: линия огня считается чистой только после нескольких чистых кадров подряд - меньше
+выстрелов в стену и дёрганья у ящиков; (2) кубик берём, если он не ведёт к врагу; (3) бьют, а врага не видно - уходим
+и ставим щит, а не стоим; (4) bar_full: полное здоровье меряется по частой длине полоски, а не по одной ошибке;
+(5) nav.out_of_gas держит выбранный выход из газа, а не меняет его каждые полсекунды.
 v6.7.1: (1) agent.py: в чате отвечает и решает модель, а действия - инструменты с проверкой; сказать «готово» без
 подтверждения она не может; (2) foreman.py: настоящие экраны выбора бойца (список листается вбок, «ВЫБРАТЬ» слева
 внизу), после выбора сверяем кубки и значок в лобби; (3) прайм: фиолетовый значок и счёт с нуля; (4) hands.py: слепая
@@ -106,6 +110,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 
 import cv2
 import mss
@@ -117,7 +122,7 @@ import brain
 from cubes import Cubes
 from hpread import HpReader
 from menus import MenuNavigator, make_ocr
-from nav import TILE, Movers, Nav, lead, tiles_between
+from nav import DIRS, TILE, Movers, Nav, lead, tiles_between
 from obstacles import ObstacleMap
 
 ROOT = os.environ.get("BS_ROOT") or os.path.dirname(os.path.abspath(__file__))  # общая папка бота (задаёт приложение)
@@ -289,6 +294,31 @@ def _mouse(up):
     """Правая кнопка мыши: в раскладке BlueStacks это прицельный выстрел в сторону курсора."""
     inp = INPUT(type=0, u=_U(mi=MOUSEINPUT(0, 0, 0, 0x0010 if up else 0x0008, 0, None)))
     user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+
+
+class Steady:
+    """Свободна ли линия огня - с выдержкой. Ответ карты от кадра к кадру мигает, и бот стрелял в стену в каждый
+    «просвет», а заодно то стоял, то шёл. Стреляем, только когда несколько кадров подряд чисто."""
+    def __init__(self, up, down):
+        self.up, self.down, self.v, self.p, self.t, self.open = up, down, 0.0, None, 0.0, False
+
+    def feed(self, clear, p, now, w):
+        if self.p is None or now - self.t > 0.6 or math.hypot(p[0] - self.p[0], p[1] - self.p[1]) / w > 0.06:
+            self.v, self.open = 0.0, False                 # другая цель - проверяем заново
+        self.p, self.t = p, now
+        self.v = min(1.0, self.v + self.up) if clear else max(0.0, self.v - self.down)
+        self.open = self.v >= 0.99 or (self.open and self.v > 0.35)
+        return self.open
+
+
+def bar_full(L, default):
+    """Длина полной полоски: самая длинная из тех, что видели много раз. Раньше брали просто самую длинную, и одна
+    ошибка измерения до конца матча превращала полное здоровье в 78%."""
+    L = np.array([x for x in L if x > 0.042])
+    if len(L) < 8:
+        return default
+    n = np.array([(np.abs(L - x) < 0.0015).sum() for x in L])
+    return float(np.median(L[np.abs(L - L[n >= max(6, 0.2 * len(L))].max()) < 0.0015])) if (n >= max(6, 0.2 * len(L))).any() else default
 
 
 class Keys:
@@ -962,6 +992,10 @@ def main():
     pickup = None            # [x, y, until] - туда выпал кубок силы
     hp_hist = []             # (t, доля здоровья)
     hp_full = None
+    bar_seen = deque(maxlen=400)      # длины своей полоски за матч
+    line_enemy, line_box = Steady(0.5, 0.45), Steady(0.27, 0.45)      # врагу хватит 2 чистых кадров, ящику нужно 4
+    alarm = [0.0, None]      # бьют, а врага не видно: [до какого времени уходить, от какого места (мир)]
+    cube_ok_t = 0.0          # до какого времени не бросаем решение идти за кубиком
     retreat_until = 0
     low_hp_since = None      # с какого момента здоровье ниже порога отступления
     escaping = False         # уходим из газа (с запасом, а не до самой границы)
@@ -1123,8 +1157,10 @@ def main():
                      min(1.0, bar[0] / w / (hp_full or cfg["hp_bar_full"])) if bar else None, now)
             if bar and bar[0] / w <= 0.07:
                 L = bar[0] / w
-                hp_full = max(hp_full or cfg["hp_bar_full"], min(L, 0.065)) if L > 0.045 else (hp_full or cfg["hp_bar_full"])
-                hp_hist.append((now, min(1.0, L / hp_full)))
+                bar_seen.append(L)
+                hp_full = bar_full(bar_seen, cfg["hp_bar_full"])
+                if L < 1.12 * hp_full:                     # длиннее полной не бывает - это ошибка измерения
+                    hp_hist.append((now, min(1.0, L / hp_full)))
         hp_hist = [p_ for p_ in hp_hist if now - p_[0] < max(cfg["hp_burst_window"], 0.6) + 0.5]
         hp_num, hp_max = hpr.value(now)
         if hp_num is not None and hp_max and (hp_num / hp_max < 0.25 or hp_num <= cfg["hp_flee"]):
@@ -1354,6 +1390,9 @@ def main():
             om.reset()                       # новая карта: пол и ящики учим заново
             pilot.reset()
             hpr.reset()
+            bar_seen.clear()
+            line_enemy.v = line_box.v = cube_ok_t = 0.0
+            alarm = [0.0, None]
             critical = False
             lock, movers, following = None, Movers(), False
             ammo, probe, wall_since, probes = [3.0, now], None, None, 0
@@ -1577,7 +1616,7 @@ def main():
                 target = (tx, ty)
                 lock = [*pilot.world((tx, ty)), now]
                 if cfg["aim"]:                             # прицельный выстрел: любой блок на пути - уже стена
-                    open_ = line_to(tgt)[0] == "clear"
+                    open_ = line_enemy.feed(line_to(tgt)[0] == "clear", pilot.world((tx, ty)), now, w)
                     wall_since = None if open_ else (wall_since or now)
                     sight = open_ or now - wall_since < 0.25
                 else:
@@ -1629,7 +1668,9 @@ def main():
                     los_ok = sight
                     if not los_ok:
                         state += " за-стеной"
-                    if tgt_dist < R and (los_ok or cfg["aim"]) and now - last["fire"] > cfg["fire_every"]:
+                    # с прицелом: линия чистая с выдержкой, либо давно закрыта (тогда fire_at решит, стоит ли пробовать)
+                    if tgt_dist < R and (los_ok if not cfg["aim"] else open_ or (wall_since and now - wall_since > 0.8)) \
+                            and now - last["fire"] > cfg["fire_every"]:
                         fire_at(tgt)
                         state += shot_["why"]
                     # супер по здоровью цели
@@ -1711,7 +1752,7 @@ def main():
                     move, target, way = (step[0] - mx, step[1] - my), None, (step[0], step[1] + fdy)
                 elif active and not retreating:
                     firing = tgt in boxes_conf and tgt_dist < R
-                    if firing and cfg["aim"] and (tiles_between((mx, my), (tx, ty), w) > cfg["shot_range"] or line_to(tgt, True)[0] != "clear"):
+                    if firing and cfg["aim"] and (tiles_between((mx, my), (tx, ty), w) > cfg["shot_range"] or not line_box.feed(line_to(tgt, True)[0] == "clear", pilot.world((tx, ty)), now, w)):
                         firing, box_near, move = False, False, (dx, dy)      # стена на пути: не бьём её, а обходим
                         state += " за-стеной"
                     if firing and now - last["fire"] > cfg["fire_every"]:
@@ -1777,10 +1818,36 @@ def main():
                 cx_, cy_ = pilot.screen((cube["x"], cube["y"]))
                 cd_ = math.hypot(cx_ - feet[0], cy_ - feet[1]) / w
                 busy = tgt_dist is not None and state.startswith(("fight", "chase")) and tgt_dist < min(R * 1.2, 0.2)
+                if cfg["keep_dist"] > 0 and enemies_ok:
+                    # дальник: за кубиком - только если это не ведёт к врагу. Иначе раз в секунду менялось «отхожу» на
+                    # «кубик», и бот дёргался между ними, заодно подходя вплотную
+                    e_me = min(tiles_between((mx, my), center(d), w) for d in enemies_ok)
+                    e_cube = min(tiles_between((cx_, cy_), (center(d)[0], center(d)[1] + fdy), w) for d in enemies_ok)
+                    safe = e_me > cfg["keep_dist"] + 3.0 and e_cube > cfg["keep_dist"] or e_cube > max(cfg["keep_dist"], e_me + 1.0)
+                    cube_ok_t = now + 1.0 if safe and e_me > 2.5 else cube_ok_t if e_me > 3.5 else 0.0
+                    busy = now >= cube_ok_t
                 if cd_ < (0.07 if busy else 0.3 if hiding else cfg["cube_range"]) and cubes.approach(cd_, now):
                     state, pickup, box_near, idle_ok = f"кубик d={cd_:.2f}", None, False, False
                     move, target, way = (cx_ - feet[0], cy_ - feet[1]), (cx_, cy_), (cx_, cy_)
 
+            # --- бьют, а врага не видно (модель не узнала или он в кусте): не стоим у ящика, уходим и закрываемся щитом ---
+            if cfg["keep_dist"] > 0 and battle_ok and active:
+                b_was = [v for t_, v in hp_hist if 0.45 < now - t_ <= 1.3]
+                hurt_now = hp is not None and len(b_was) >= 3 and float(np.median(b_was)) - hp > 0.08 and gas_min > 0.03
+                if hurt_now and not any(dist_(d) < 0.38 for d in enemies_ok):
+                    near_b = min((d for d in boxes_ok if dist_(d) < 0.09), key=dist_, default=None)       # «ящик» под носом - может, это и есть враг
+                    src = pilot.world(center(near_b)) if near_b else None
+                    if src is None and last_enemy and now - last_enemy[2] < 5:
+                        src = pilot.world((last_enemy[0], last_enemy[1]))
+                    if now > alarm[0]:
+                        log("Бьют, а врага не вижу - ухожу")
+                    ahead_ = DIRS[pilot.dir] if pilot.dir is not None else (0.0, 1.0)      # чаще всего нарываемся на того, к кому шли
+                    alarm = [now + 1.8, src or pilot.world((mx + ahead_[0] * 0.06 * w, my + ahead_[1] * 0.06 * w))]
+                if now < alarm[0] and not any(dist_(d) < 0.38 for d in enemies_ok) and not retreating:
+                    way = pilot.flee(feet, [(p_[0], p_[1] + fdy) for p_ in (pilot.screen(alarm[1]),)], now, ally_goal)
+                    if way:
+                        move, target, hurry, box_near, idle_ok = (way[0] - feet[0], way[1] - feet[1]), None, True, False, False
+                        state = "УХОЖУ (бьют из ниоткуда)"
             if duel:
                 state = "DUEL " + state
             elif fight_back:
@@ -1841,7 +1908,7 @@ def main():
                 was = [v for t_, v in hp_hist if 0.5 < now - t_ <= 1.3]
                 hit = hp is not None and was and float(np.median(was)) - hp > 0.07
                 who = None
-                if e_d < 0.14 or (e_d < 0.42 and (critical or hit or (hp is not None and hp < cfg["shield_hp"]))):
+                if e_d < 0.14 or (now < alarm[0] and not escaping) or (e_d < 0.42 and (critical or hit or (hp is not None and hp < cfg["shield_hp"]))):
                     who = "себе"
                 elif (hp is None or hp >= 0.6) and now - last.get("ally_shield", 0) > cfg["ally_shield_every"]:
                     for d in allies_conf:                 # изредка: союзника рядом бьют, а у нас всё спокойно
