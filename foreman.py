@@ -18,13 +18,12 @@ import numpy as np
 import goals
 import hands
 from goals import P
-from menus import NEXT_POS, SCREENS, MenuNavigator, lobby_cups
+from menus import BADGE_CARD, NEXT_POS, SCREENS, MenuNavigator, has_prime, lobby_cups, parse_trophies
 
 API = "http://127.0.0.1:8765"
 BATTLE_WAIT = 300                          # дольше бой не идёт
 QUIET = 900                                # столько секунд без нового матча - что-то не так
 NO_PROGRESS = 30                           # матчей без роста кубков
-BRAWLERS_BTN = (92, 497)                   # «БОЙЦЫ» в лобби слева
 # имена на карточках: нужны все, чтобы не спутать похожие (ГАС и ГРЕЙ, ДЖЕКИ и ДЖЕССИ)
 CARD = {"gus": "гас", "el_primo": "эль примо", "shelly": "шелли", "edgar": "эдгар", "jacky": "джеки"}
 OTHERS = ["нита", "кольт", "булл", "брок", "барли", "поко", "роза", "джесси", "динамайк", "тик", "8-бит", "рико", "дэррил", "пенни",
@@ -66,18 +65,43 @@ def white(img):
     return cv2.cvtColor(255 - ((h[:, :, 1] < 70) & (h[:, :, 2] > 170)).astype(np.uint8) * 255, cv2.COLOR_GRAY2BGR)
 
 
+# во что OCR превращает русские буквы карточек: одна строка - буквы, которые он путает между собой
+_LOOKS = ("aадλ", "6бg", "bвьъыъ", "rгтt", "eеё", "xжх", "3зэ", "mийшщцмwumилпnjиu", "kк", "hн", "oо0qю", "pр", "cс", "yу4ч", "fф中φ@", "яr")
+_LK = {}
+for _i, _g in enumerate(_LOOKS):
+    for _ch in _g:
+        _LK.setdefault(_ch, _g[0])
+_NEAR = {frozenset(p): c for p, c in ((("a", "m"), 0.35), (("6", "b"), 0.35), (("6", "e"), 0.5), (("e", "3"), 0.5), (("h", "m"), 0.5),
+                                      (("f", "p"), 0.5), (("r", "p"), 0.5), (("3", "b"), 0.5))}
+
+
+def _look(t):
+    return "".join(_LK.get(c, c) for c in t.lower() if c.isalnum() or c in _LK)
+
+
+def _wdist(a, b):
+    """Расстояние между надписями целиком: путаница похожих букв стоит дёшево. Доля от длины."""
+    prev = [j * 0.8 for j in range(len(b) + 1)]
+    for i, x in enumerate(a, 1):
+        cur = [i * 0.8]
+        for j, y in enumerate(b, 1):
+            cur.append(min(prev[j] + 0.8, cur[j - 1] + 0.8, prev[j - 1] + (0 if x == y else _NEAR.get(frozenset((x, y)), 1.0))))
+        prev = cur
+    return prev[-1] / max(len(a), len(b), 1)
+
+
+_NAMES = [(k, _look(n)) for k, n in list(CARD.items()) + [(o, o) for o in OTHERS]]
+
+
 def which_card(text):
-    """Имя с карточки -> (id или русское имя, доля ошибок). Короткие имена должны совпасть полностью."""
-    s = hands.skel(text)
-    best, bd = None, 9.0
-    for key, name in list(CARD.items()) + [(o, o) for o in OTHERS]:
-        w = hands.skel(name)
-        if abs(len(w) - len(s)) > (0 if len(w) <= 4 else 2):
-            continue
-        d = max(hands._dist(w, s), hands._dist(s, w))
-        if d < bd:
-            best, bd = key, d
-    return (best, bd) if bd <= (0.0 if len(s) <= 3 else 0.26 if len(s) <= 4 else 0.34) else (None, bd)
+    """Надпись с карточки -> (id или русское имя, ошибка). Не уверены (похожа на двоих) - None."""
+    s = _look(text)
+    if len(s) < 2 or text.strip().isdigit():
+        return None, 1.0
+    D = sorted((_wdist(w, s), k) for k, w in _NAMES)
+    (d, who), d2 = D[0], D[1][0]
+    limit = 0.01 if len(s) <= 2 else 0.13 if len(s) == 3 else 0.27 if len(s) <= 5 else 0.32
+    return (who, d) if d <= limit and d2 - d >= 0.04 else (None, d)
 
 
 def is_choose(text):
@@ -200,64 +224,126 @@ class Foreman:
         return None
 
     # ---------- выбор бойца ----------
-    def cards(self, img):
-        """Карточки бойцов на экране: {кто: (x, y)}. Два чтения: обычное и только белые буквы."""
-        out = {}
-        for pic in (img, white(img)):
-            for t, x, y in self.nav.read(pic, (0, 60, 1920, 1080), 1.5):
+    def cards(self, img, want=None):
+        """Карточки бойцов на экране: {кто: (x, y, ошибка)}. OCR теряет то одно имя, то другое, поэтому читаем
+        в нескольких видах; нужного бойца узнали уверенно - дальше не читаем."""
+        out, body = {}, img[200:1080]
+        for k, clean in ((1.5, False), (2.0, True), (1.0, False), (1.0, True), (1.5, True), (0.7, True)):
+            pic = cv2.resize(body, None, fx=k, fy=k, interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC)
+            try:
+                res, _ = self.nav._ocr_engine()(white(pic) if clean else pic)
+            except Exception:
+                continue
+            for box, t, _ in res or []:
                 who, d = which_card(t)
                 if who and (who not in out or d < out[who][2]):
-                    out[who] = (x, y, d)
+                    out[who] = (sum(p[0] for p in box) / 4 / k, sum(p[1] for p in box) / 4 / k + 200, d)
+            if want in out and out[want][2] < 0.1:
+                break
         return out
 
+    @staticmethod
+    def framed(img, x, y):
+        """Белая рамка вокруг карточки с именем в точке (x, y) - этот боец сейчас выбран."""
+        x, y = int(x), int(y)
+        part = img[min(1079, y + 40):min(1080, y + 78), max(0, x - 200):x + 40]
+        if part.shape[0] < 10 or part.shape[1] < 100:
+            return False
+        return bool((part.min(axis=2) > 200).mean(axis=1).max() > 0.75)
+
+    def card_open(self, img, brawler):
+        """Экран бойца: {"right": это он, "btn": кнопка «ВЫБРАТЬ», "cups": число, "prime": прайм уже есть} или None."""
+        T = self.words(img)
+        btn = next((t for t in T if is_choose(t["text"]) and t["y"] > 850), None)
+        if btn is None:
+            return None
+        name = CARD[brawler]
+        # имя стоит вместе с названием облика («МРАЧНЫЙ ГАС», «ЭДГАР В МАСКЕ») - ищем его среди слов заголовка
+        head = [t["text"] for t in T if t["x"] < 760 and 120 < t["y"] < 340]
+        head += [t for k in (1.0, 0.7) for t, _, _ in self.nav.read(img, (120, 120, 760, 330), k)]
+        right = any(which_card(w)[0] == brawler for h in head for w in [h] + h.split())
+        if not right and len(name) >= 5:
+            right = any(hands._dist(_look(name), _look(h)) <= 0.2 for h in head)
+        cups = next((v for v in (parse_trophies(t) for k in (1.5, 1.0) for t, _, _ in self.nav.read(img, (130, 400, 430, 505), k)) if v is not None), None)
+        near = next((t["text"] for t in T if t is not btn and hands.is_forbidden(t["text"])
+                     and abs(t["x"] - btn["x"]) < (t["w"] + btn["w"]) / 2 + 15 and abs(t["y"] - btn["y"]) < (t["h"] + btn["h"]) / 2 + 15), None)
+        return {"right": right, "btn": btn, "cups": cups, "prime": has_prime(img, BADGE_CARD), "near": near, "head": " ".join(head)[:60]}
+
+    def open_list(self, brawler):
+        """Лобби -> список бойцов. Нажатие может не сработать (игра задумалась), поэтому до трёх попыток."""
+        for i in range(3):
+            self.tap(*((92, 497), (103, 515), (75, 480))[i], "БОЙЦЫ")
+            for _ in range(4):
+                self.sleep(1.5)
+                img = self.shot()
+                if self.nav.classify(img)[0] == "lobby":
+                    continue
+                C = self.cards(img, brawler)
+                if len(C) >= 2 or brawler in C:
+                    return img, C
+            self.go_lobby(60)
+        raise Stuck("нажал «БОЙЦЫ» три раза, но список бойцов не открылся")
+
     def select(self, brawler):
-        """Лобби -> БОЙЦЫ -> карточка -> ВЫБРАТЬ -> лобби."""
+        """Лобби -> БОЙЦЫ -> карточка -> ВЫБРАТЬ -> лобби -> проверка, что стоит именно он. -> {"cups", "prime"}"""
         name = CARD.get(brawler)
         if name is None:
             raise Stuck("не знаю, как этот боец подписан в игре")
-        self.tap(*BRAWLERS_BTN, "БОЙЦЫ")
-        self.sleep(2.5)
+        up = name.upper()
+        img, C = self.open_list(brawler)
         seen, same = None, 0
-        for page in range(32):
+        for _ in range(45):
             self.check()
             hands.lock(60)
-            img = self.shot()
-            C = self.cards(img)
-            if page == 0 and len(C) < 2:
-                self.sleep(2.0)
-                img = self.shot()
-                C = self.cards(img)
-                if len(C) < 2:
-                    raise Stuck("не открылся список бойцов")
-            if brawler in C and C[brawler][1] > 150:
+            if brawler in C and 150 < C[brawler][0] < 1870:
                 break
             key = sorted(C)
             same = same + 1 if key == seen else 0
             if same >= 2:
-                raise Stuck(f"не нашёл в списке бойца {name.upper()}")
+                raise Stuck(f"пролистал весь список и не нашёл в нём {up}")
             seen = key
-            self.nav.dev.swipe(960, 800, 960, 420, 0.7)
+            self.nav.dev.swipe(1400, 640, 700, 640, 0.7)      # список листается вбок
             self.sleep(1.6)
-        else:
-            raise Stuck(f"не нашёл в списке бойца {name.upper()}")
-        x, y, _ = C[brawler]
-        self.tap(x - 60, y - 70, name.upper())
-        for _ in range(4):
-            self.sleep(1.8)
             img = self.shot()
-            T = self.words(img)
-            right = any(which_card(t["text"])[0] == brawler for t in T)
-            btn = next((t for t in T if is_choose(t["text"])), None)
-            if btn and right:
-                # на этом же экране есть «УЛУЧШИТЬ» с ценой - это нормально, лишь бы не вплотную к нашей кнопке
-                bad = next((t["text"] for t in T if t is not btn and hands.is_forbidden(t["text"])
-                            and abs(t["x"] - btn["x"]) < (t["w"] + btn["w"]) / 2 + 15 and abs(t["y"] - btn["y"]) < (t["h"] + btn["h"]) / 2 + 15), None)
-                if bad:
-                    raise Stuck(f"вплотную к «ВЫБРАТЬ» стоит «{bad}», нажимать не стал")
-                self.tap(btn["x"], btn["y"], "ВЫБРАТЬ")
-                self.sleep(2.0)
-                return
-        raise Stuck(f"открыл {name.upper()}, но не вижу кнопку «ВЫБРАТЬ»")
+            C = self.cards(img, brawler)
+        else:
+            raise Stuck(f"не нашёл в списке {up}")
+        x, y, _ = C[brawler]
+        was = self.framed(img, x, y)
+        self.tap(x - 60, y - 80, up)
+        card = None
+        for _ in range(5):
+            self.sleep(1.5)
+            card = self.card_open(self.shot(), brawler)
+            if card:
+                break
+        if card is None:
+            raise Stuck(f"нажал на карточку {up}, но не вижу экран с кнопкой «ВЫБРАТЬ»")
+        if not card["right"]:
+            who = next((w for w in (which_card(q)[0] for q in card["head"].split()) if w), None)
+            raise Stuck(f"нажал на карточку {up}, а открылся другой боец" + (f" ({CARD.get(who, who).upper()})" if who else ""))
+        if card["near"]:
+            raise Stuck(f"вплотную к «ВЫБРАТЬ» стоит «{card['near']}», нажимать не стал")
+        self.tap(card["btn"]["x"], card["btn"]["y"], "ВЫБРАТЬ")
+        self.sleep(2.0)
+        img = self.go_lobby(60)
+        # не верим нажатию: в лобби должны стоять те же кубки и тот же значок, что на карточке этого бойца
+        got, prime = self.cups_here(img), has_prime(self.shot())
+        if card["cups"] is None or got is None:
+            if not was and not self.framed_in_list(brawler):
+                raise Stuck(f"выбрал {up}, но проверить не смог: кубки не читаются и рамки вокруг него в списке нет")
+        elif got != card["cups"] or prime != card["prime"]:
+            raise Stuck(f"нажал «ВЫБРАТЬ» у {up} ({card['cups']} кубков), а в лобби стоит боец с {got} кубками - это не он")
+        say(f"проверил: в лобби {up}, кубков {got}")
+        return {"cups": got if got is not None else card["cups"], "prime": prime}
+
+    def framed_in_list(self, brawler):
+        img, C = self.open_list(brawler)
+        ok = brawler in C and self.framed(img, *C[brawler][:2])
+        self.nav.dev.keyevent(4)
+        self.sleep(1.5)
+        self.go_lobby(60)
+        return ok
 
     # ---------- бот ----------
     def bot_running(self):
@@ -316,12 +402,17 @@ class Foreman:
         if not g.get("selected"):
             self.put(status="select")
             self.select(g["brawler"])
-            img = self.go_lobby(60)
+            img = self.shot()
             self.put(selected=True)
         c = self.cups_here(img)
         if c is None:
             raise Stuck("не смог прочитать кубки бойца в лобби")
+        prime = has_prime(self.shot())
         g = self.check()
+        if g.get("first") is None and prime and g["target"] >= goals.PRIME and not g.get("again"):
+            self.put(first=c, started=time.time(), had_prime=True)      # прайм взяли раньше, заново его брать не нужно
+            return True
+        self.put(prime0=g.get("prime0", prime))
         kw = {"base": {"t": time.time(), "cups": c}}
         if g.get("first") is None:
             kw |= {"first": c, "started": time.time(), "mark": {"n": 0, "best": c}, "old": self.old_settings()}
@@ -423,6 +514,13 @@ class Foreman:
         s = goals.summary(g)
         names = {b["id"]: b["name"] for b in self.api("/api/state")["brawlers"]}
         nm, h = names.get(g["brawler"], g["brawler"]), s["minutes"]
+        if g.get("had_prime"):
+            return f"На бойце {nm} прайм уже взят раньше, пушить не нужно. До следующей тысячи у него {cups if cups is not None else '?'} кубков. Боец выбран."
+        if cups is None:
+            cups = max(s["cups"] or 0, g["target"])
+            got = f" Было {g['first']}. В лобби фиолетовый значок прайма, кубки начались заново."
+            body = f" Матчей: {s['matches']}, побед: {s['wins']}, удачных мест: {s['good']}. Времени ушло: {h // 60} ч {h % 60} мин."
+            return f"Прайм взят! {nm}: {cups} кубков.{got}{body}"
         got = "" if g.get("first") is None else f" Было {g['first']}, набрал {cups - g['first']:+d}."
         prime = "Прайм взят" if g["target"] == goals.PRIME else "Цель выполнена"
         body = f" Матчей: {s['matches']}, побед: {s['wins']}, удачных мест: {s['good']}. Времени ушло: {h // 60} ч {h % 60} мин." if s["matches"] else ""
@@ -437,6 +535,12 @@ class Foreman:
                 img = self.go_lobby()
                 est = goals.estimate(self.goal())
                 c = self.cups_here(img)
+                g = self.goal()
+                if g.get("had_prime"):
+                    return self.close("done", self.report(g, c))
+                # после 1000 кубков игра ставит фиолетовый значок и считает кубки заново: «3» здесь - это и есть прайм
+                if has_prime(self.shot()) and not g.get("prime0") and g["target"] >= goals.PRIME:
+                    return self.close("done", self.report(g, None))
                 if c is not None and c < g["target"]:      # счёт разошёлся с игрой - верим игре и играем дальше
                     self.put(f"Проверил в лобби: на самом деле {c} кубков, осталось {g['target'] - c}. Продолжаю.", status="start")
                     continue
@@ -484,6 +588,38 @@ class Foreman:
                 hands.unlock()
 
 
+    # ---------- разовые дела для агента (agent.py) ----------
+    def once_select(self, brawler):
+        self.check = lambda: None
+        self.stop_bot()
+        self.go_lobby()
+        r = self.select(brawler)
+        self.api("/api/brawler", {"brawler": brawler})
+        return {"ok": True, "brawler": brawler, "cups": r["cups"], "prime": r["prime"], "checked": True}
+
+    def once_look(self):
+        img = self.shot()
+        scr = self.nav.classify(img)[0]
+        r = {"ok": True, "screen": {"lobby": "лобби", "matchmaking": "подбор игроков", "play_again": "итоги матча", "result_exit": "итоги матча",
+                                    "spectator_exit": "погиб, смотрит чужой бой"}.get(scr, "другой экран")}
+        if scr == "lobby":
+            r |= {"cups": self.cups_here(img), "prime": has_prime(img)}
+        r["texts"] = [t["text"] for t in self.words(img)][:30]
+        return r
+
+
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if len(sys.argv) > 1:                          # разовое дело: ответ - последняя строка, JSON
+        try:
+            f = Foreman()
+            r = f.once_select(sys.argv[2]) if sys.argv[1] == "--select" else f.once_look()
+        except Exception as e:
+            r = {"ok": False, "error": str(e) if isinstance(e, Stuck) else f"{type(e).__name__}: {e}"}
+            if sys.argv[1] == "--select":
+                r["request"] = f.request(r["error"]) if "f" in globals() else None
+        finally:
+            hands.unlock()
+        print(json.dumps(r, ensure_ascii=False))
+        sys.exit(0)
     Foreman().run()

@@ -19,12 +19,13 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import agent
 import goals
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 BOOT = uuid.uuid4().hex      # по нему foreman.py замечает, что приложение перезапустили
 PORT = 8765
-APP = "6.7"                 # версия приложения: по ней узнаём, что в фоне осталась старая копия
+APP = "6.7.1"                 # версия приложения: по ней узнаём, что в фоне осталась старая копия
 PY = os.path.join(ROOT, "yolo-env", "Scripts", "python.exe")
 if not os.path.exists(PY):
     PY = sys.executable.replace("pythonw.exe", "python.exe")
@@ -54,7 +55,8 @@ VERSION_INFO = {
     "v6.4": "Видит кубики усиления и собирает их; Гас со щитом; бойцы разложены по классам",
     "v6.5": "Меню без остановок: нет «Играть снова» - сам выходит в лобби и жмёт Играть",
     "v6.6": "Гас: целится во врагов, держит дистанцию, не бьёт стены, щит на себя; меню: поднятая рука, серая кнопка, подарки",
-    "v6.7": "Командир с целями: «запушь прайм на Гасе» - сам выбирает бойца, играет до 1000 и пишет отчёт (самая новая)",
+    "v6.7": "Командир с целями: «запушь прайм на Гасе» - сам выбирает бойца, играет до 1000 и пишет отчёт",
+    "v6.7.1": "Командир - настоящий ИИ: сам решает и пользуется инструментами; выбор бойца проверяет по экрану; понимает прайм (самая новая)",
 }
 # семь классов бойцов, как в игре. Новый боец: положить presets/<id>.json и вписать сюда его класс
 CLASSES = [("assassin", "Убийцы"), ("tank", "Танки"), ("marksman", "Снайперы"), ("damage", "Дамаг-диллеры"),
@@ -238,21 +240,168 @@ def goal_control(cmd, text=""):
     return None
 
 
-def goal_chat(message):
-    m = goals.parse(message, my_brawlers(), BRAWLER_CLASS)
-    if not m:
-        return None
-    if m["cmd"] != "goal":
-        return goal_control(m["cmd"], message)
-    note = " Прокачивать бойцов научусь в v6.8, пока играю на том уровне, что есть." if m["upgrade"] else ""
-    return goal_propose(m["brawlers"], m["target"], note)
+# ---------------- агент: модель решает, инструменты делают (agent.py) ----------------
+def class_names():
+    names = dict(CLASSES)
+    return {b: names.get(c, c) for b, c in BRAWLER_CLASS.items()}
+
+
+def mentioned(text):
+    """Каких бойцов назвал владелец: по имени, по классу («на каждом танке») или всех сразу."""
+    t, names = text.lower().replace("ё", "е"), my_brawlers()
+    who = [b for b in names if re.search(goals.ALIASES.get(b, r"\b" + re.escape(names[b].lower())), t)]
+    for c, rx in goals.CLASS_WORDS.items():
+        if re.search(rx, t):
+            who += [b for b in names if BRAWLER_CLASS.get(b) == c]
+    if re.search(r"\bвсех\b|кажд(ом|ого|ый) бойц|все(м|х)? бойц", t):
+        who = list(names)
+    return who
+
+
+def foreman_once(*args, timeout=240):
+    """Разовое дело исполнителя: выбрать бойца или посмотреть на экран. Ответ - JSON последней строкой."""
+    r = subprocess.run([PY, os.path.join(ROOT, "foreman.py"), *args], cwd=ROOT, capture_output=True, timeout=timeout,
+                       env=dict(os.environ, BS_ROOT=ROOT, PYTHONIOENCODING="utf-8"), creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0)
+    lines = r.stdout.decode("utf-8", "replace").strip().splitlines()
+    try:
+        return json.loads(lines[-1])
+    except (IndexError, ValueError):
+        return {"ok": False, "error": "исполнитель не ответил: " + r.stderr.decode("utf-8", "replace").strip()[-200:]}
+
+
+def tool_push(a):
+    b, names, d = a["brawler"], my_brawlers(), goals.load()
+    try:
+        target = int(a.get("cups") or goals.PRIME)
+    except (TypeError, ValueError):
+        target = goals.PRIME
+    if not 1 <= target <= 1000:
+        return {"ok": False, "error": "кубков может быть от 1 до 1000: после 1000 игра ставит прайм и считает заново"}
+    g = d["active"]
+    if g and g["brawler"] == b and g["target"] == target and g["status"] in goals.OPEN:
+        if GOAL.running():
+            return {"ok": True, "text": "эта цель уже выполняется. " + goals.describe(d, names)}
+        goal_run()
+        return {"ok": True, "text": f"продолжаю прежнюю цель: {names[b]}, {target} кубков"}
+    new = goals.new_goal(b, target)
+    if g and GOAL.running():
+        if any(q["brawler"] == b for q in d["queue"]):
+            return {"ok": True, "text": f"{names[b]} уже стоит в очереди"}
+        d["queue"].append(new)
+        goals.save(d)
+        return {"ok": True, "text": f"{names[b]} поставлен в очередь, сейчас выполняется {names.get(g['brawler'])}"}
+    d["active"] = new                             # прежняя цель стояла на паузе или ждала ответа - новая важнее
+    goals.save(d)
+    goal_run()
+    return {"ok": True, "text": f"цель принята: {names[b]} до {target} кубков. Работа только началась: сейчас будет выход в лобби, выбор бойца и "
+            "проверка, потом бои. Боец ещё НЕ выбран, о каждом шаге придёт отдельное сообщение. Мышь и клавиатуру не трогать"}
+
+
+def tool_select(a):
+    if GOAL.running():
+        return {"ok": False, "error": "сейчас выполняется цель, боец занят. Сначала поставь её на паузу"}
+    r = foreman_once("--select", a["brawler"])
+    if r.get("ok"):
+        n = my_brawlers()[a["brawler"]]
+        r["text"] = f"боец {n} выбран и проверен по экрану лобби, кубков {r['cups']}" + (", прайм у него уже есть (кубки идут заново)" if r.get("prime") else "")
+    return r
+
+
+def tool_goal(a):
+    act = str(a.get("action"))
+    if act not in ("pause", "resume", "cancel"):
+        return {"ok": False, "error": "action бывает pause, resume или cancel"}
+    d = goals.load()
+    if not d["active"]:
+        return {"ok": False, "error": "сейчас цели нет"}
+    if act == "resume" and GOAL.running():
+        return {"ok": True, "text": "цель и так выполняется"}
+    if act == "pause" and not GOAL.running():
+        return {"ok": True, "text": "цель и так на паузе"}
+    return {"ok": True, "text": goal_control(act, LAST["message"])}
+
+
+def tool_status(a):
+    s = stats()
+    b = jload(CFG, {}).get("brawler")
+    last = s["recent"][:8]
+    day = [r for r in jlines(os.path.join(ROOT, "results.jsonl")) if str(r.get("t", "")).startswith(time.strftime("%Y-%m-%d"))]
+    return {"ok": True, "goal": goals.describe(goals.load(), my_brawlers()), "bot_running": BOT.running(),
+            "brawler_in_bot": my_brawlers().get(b, b), "последние места": [r["place"] for r in last],
+            "матчей сегодня": len(day), "побед сегодня": sum(r["place"] == 1 for r in day), "кубков за сутки": s["all"].get("cups_day"),
+            "кубков за час": s["all"].get("cups_hour"), "матчей за всё время": s["all"]["n"], "побед за всё время": s["all"].get("wins")}
+
+
+def tool_style(a):
+    cfg = jload(CFG, {})
+    ch = clamp(a.get("params"))
+    if a.get("mode") in MODES:
+        ch["mode"] = a["mode"]
+    if not ch:
+        return {"ok": False, "error": f"mode бывает {', '.join(MODES)}"}
+    cfg.update(ch)
+    save_config(cfg, f"чат с командиром: {ch}")
+    return {"ok": True, "text": f"настройки применены: {ch}"}
+
+
+def tool_menu(a):
+    task = str(a.get("task") or "").strip()[:300]
+    if not task:
+        return {"ok": False, "error": "не сказано, что сделать"}
+    if re.search(r"бойц|выбра|брав?лер|играть|матч|бой\b", task.lower()) or mentioned(task):
+        return {"ok": False, "error": "бойца выбирает select_brawler, играет push. menu - только почта, задания и бесплатные награды"}
+    if GOAL.running() or BOT.running():
+        return {"ok": False, "error": "сейчас идёт игра, в меню лезть нельзя"}
+    if not CMD.running():
+        return {"ok": False, "error": "руки выключены: нужно нажать «Запустить командира»"}
+    jsave(os.path.join(ROOT, "hands_task.json"), {"t": time.time(), "goal": task})
+    return {"ok": True, "text": "задание передано рукам, но проверить результат я не могу: модель не видит картинку. Пусть владелец посмотрит на экран"}
+
+
+AGENT_TOOLS = {"push": tool_push, "select_brawler": tool_select, "goal": tool_goal, "status": tool_status,
+               "look": lambda a: foreman_once("--look", timeout=60), "style": tool_style, "menu": tool_menu}
+
+
+def agent_state():
+    cfg, d, s = jload(CFG, {}), goals.load(), stats()
+    a, last = s["all"], s["recent"][:6]
+    return ((goals.describe(d, my_brawlers()) if d["active"] else "Цели нет.") + f" Бот {'играет' if BOT.running() else 'выключен'}. "
+            f"Последние места: {', '.join(str(r['place']) for r in last) or 'нет данных'}. Кубков за сутки: {a.get('cups_day') if a.get('cups_day') is not None else 'нет данных'}. "
+            f"В настройках бота боец {my_brawlers().get(cfg.get('brawler'), '?')}, стиль {cfg.get('mode')}. "
+            "Кто выбран в самой игре, без look или select_brawler не известно.")
+
+
+def agent_log(rec):
+    with open(os.path.join(ROOT, "commander_log.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps(dict(rec, t=time.strftime("%Y-%m-%d %H:%M:%S")), ensure_ascii=False) + "\n")
+
+
+LAST = {"message": ""}        # что владелец написал только что: «боец выбран» означает, что выбирать не надо
+SAID = {}                     # номер новости -> слова модели
+
+
+def narrator():
+    """Новости исполнителя рассказывает модель. Не ответила или переврала - показываем сам факт."""
+    seen = None
+    while True:
+        time.sleep(1)
+        try:
+            for n in goals.load()["news"]:
+                if seen is None or n["id"] <= seen or n["id"] in SAID:
+                    continue
+                SAID[n["id"]] = agent.narrate(lambda m: llm_chat(m, 60), n["text"], my_brawlers().values())
+            seen = max([seen or 0] + [n["id"] for n in goals.load()["news"]]) if seen is None else seen
+        except Exception:
+            pass
 
 
 def goal_state():
     d = goals.load()
     g = d["active"]
     return {"active": None if not g else dict(g, name=my_brawlers().get(g["brawler"], g["brawler"]), sum=goals.summary(g)), "queue": d["queue"],
-            "news": d["news"][-10:], "running": GOAL.running(), "text": goals.describe(d, my_brawlers())}
+            # новость, которую модель ещё пересказывает, придержим (не дольше минуты)
+            "news": [dict(n, text=SAID.get(n["id"], n["text"])) for n in d["news"][-10:]
+                     if n["id"] in SAID or time.time() - time.mktime(time.strptime(n["t"], "%Y-%m-%d %H:%M:%S")) > 65], "running": GOAL.running(), "text": goals.describe(d, my_brawlers())}
 
 
 def goal_after_restart():
@@ -304,19 +453,6 @@ def _llm_chat(base, key, body, timeout):
     return text.split("</think>")[-1].strip()
 
 
-CHAT_SYSTEM = """Ты - командир бота для Brawl Stars (одиночное столкновение). Быстрый бот играет сам по правилам,
-ты общаешься с владельцем бота и меняешь настройки поведения. Отвечай по-русски, коротко и по делу.
-Если владелец просит изменить поведение, в САМОМ КОНЦЕ ответа добавь одну строку JSON вида
-{"mode": "auto|aggressive|defensive|farm", "params": {"имя": число}} - только то, что меняешь.
-Менять можно только эти параметры (в этих пределах): BOUNDS
-Режимы: aggressive - давить, defensive - держать дистанцию и раньше уходить, farm - ломать ящики, auto - обычный.
-Если менять ничего не нужно - JSON не пиши.
-У тебя есть РУКИ: ты можешь нажимать в игре (в меню, не в бою). Если владелец просит что-то сделать в игре
-(зайти в почту, забрать награду, выбрать бойца, посмотреть задания), добавь в конце строку JSON
-{"do": "что сделать, одной фразой"}.
-Если владелец ставит цель набрать кубки на бойце, добавь в конце {"goal": {"brawler": "BRAWLERS", "cups": 1000}}. Прайм - это 1000 кубков. Покупки, магазин, гемы и улучшения руками делать нельзя - скажи об этом."""
-
-
 def clamp(params):
     out = {}
     for k, v in (params or {}).items():
@@ -356,52 +492,14 @@ def look_test(ver, model):
 
 
 def chat(history, message):
-    reply = goal_chat(message)           # цели и ответы про них - без модели: сразу и без ошибок
-    if reply:
-        return reply, {}
-    cfg = jload(CFG, {})
-    status = jload(os.path.join(ROOT, "status.json"), {})
-    results = jlines(os.path.join(ROOT, "results.jsonl"))[-10:]
-    matches = jlines(os.path.join(ROOT, "matches.jsonl"))[-5:]
-    ctx = (f"Боец: {cfg.get('brawler')}, режим: {cfg.get('mode')}.\n"
-           f"Текущие параметры: {json.dumps({k: cfg.get(k) for k in BOUNDS}, ensure_ascii=False)}\n"
-           f"Сейчас: {json.dumps(status, ensure_ascii=False)}\n"
-           f"Места в последних матчах: {[r.get('place') for r in results]}\n"
-           f"Последние матчи: {json.dumps(matches, ensure_ascii=False)}\n"
-           f"Обучение: {json.dumps(brief_learning(), ensure_ascii=False)}\nЦель: {goals.describe(goals.load(), my_brawlers())}")
-    msgs = [{"role": "system", "content": CHAT_SYSTEM.replace("BOUNDS", json.dumps(BOUNDS)).replace("BRAWLERS", "|".join(my_brawlers())) + "\n\nДанные:\n" + ctx}]
-    for h in history[-10:]:
-        if h.get("role") in ("user", "assistant") and isinstance(h.get("content"), str):
-            msgs.append({"role": h["role"], "content": h["content"]})
-    msgs.append({"role": "user", "content": message})
-    reply = llm_chat(msgs)
-    applied = {}
-    m = None
-    for m in re.finditer(r"\{[^{}]*(\{[^{}]*\})?[^{}]*\}", reply):
-        pass
-    if m:
-        try:
-            j = json.loads(m.group(0))
-            if isinstance(j.get("goal"), dict) and not GOAL.running():
-                plan = goal_propose([str(j["goal"].get("brawler"))], int(j["goal"].get("cups") or goals.PRIME))
-                return (reply.replace(m.group(0), "").strip() + "\n\n" + plan).strip(), {}
-            changes = clamp(j.get("params"))
-            if j.get("mode") in MODES and j.get("mode") != cfg.get("mode"):
-                changes["mode"] = j["mode"]
-            if isinstance(j.get("do"), str) and j["do"].strip():
-                if CMD.running():
-                    jsave(os.path.join(ROOT, "hands_task.json"), {"t": time.time(), "goal": j["do"].strip()[:300]})
-                    applied = {"руки": j["do"].strip()[:120]}
-                else:
-                    reply = reply.replace(m.group(0), "").strip() + "\n(Чтобы я мог нажимать в игре, запусти командира.)"
-            if changes:
-                cfg.update(changes)
-                save_config(cfg, f"чат с командиром: {changes}")
-                applied = dict(applied, **changes)
-            reply = reply.replace(m.group(0), "").strip()
-        except Exception:
-            pass
-    return reply, applied
+    """Сообщение владельца -> ответ модели. Все действия - через инструменты, их видно в applied."""
+    LAST["message"] = message
+    ag = agent.Agent(lambda m: llm_chat(m), AGENT_TOOLS, my_brawlers(), class_names(), mentioned, agent_state, agent_log)
+    try:
+        reply, did = ag.run(history, message)
+    except RuntimeError as e:
+        raise RuntimeError(f"{e}. Кнопки «Пауза» и «Снять цель» работают и без модели") from None
+    return reply, [{"tool": t, "args": a, "ok": bool(r.get("ok")), "error": r.get("error")} for t, a, r in did]
 
 
 # ---------------- статистика ----------------
@@ -686,6 +784,7 @@ def main():
             open_window()
         return
     goal_after_restart()
+    threading.Thread(target=narrator, daemon=True).start()
     threading.Thread(target=watch_update, args=(srv, born), daemon=True).start()
     if "--no-window" not in sys.argv:
         threading.Timer(0.5, open_window).start()

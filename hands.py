@@ -314,7 +314,8 @@ class Hands:
                 break
             act, why = a.get("action"), str(a.get("reason", ""))[:120]
             if act == "done" and not unstuck:
-                ok, last = True, why or "готово"
+                # слепая модель не знает, получилось ли: однажды она так «выбрала» бойца, нажав на праздничное событие
+                ok, last = self.sees, (why or "готово") if self.sees else "нажал: " + ", ".join(c[4] for c in chain[-5:]) + ". Проверить не могу: картинку не вижу"
                 break
             if act == "tap":
                 t = next((t for t in texts if t["n"] == a.get("n")), None)
@@ -325,6 +326,9 @@ class Hands:
                     continue
                 label = t["text"] if t else f"{x},{y}"
                 bad = check_tap(texts, x, y)
+                if bad is None and not unstuck and any(_dist(skel("играть"), skel(q["text"])) <= 0.2 and abs(q["x"] - x) < q["w"] / 2 + 90
+                                                       and abs(q["y"] - y) < q["h"] / 2 + 60 for q in texts):
+                    bad = "бой запускает только бот, а не руки"
                 if bad is None and (step and label in refused):
                     bad = "уже нажимал - не помогло"
                 if bad:

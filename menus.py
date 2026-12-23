@@ -146,13 +146,29 @@ def lobby_cups(nav, img):
                 t = str(res[0][0]).strip() if res else ""
             except Exception:
                 return None
+            t = t.replace("O", "0").replace("o", "0").replace("О", "0")
             if re.fullmatch(r"\d{1,4}", t) and len(t) == len(g):
                 votes[int(t)] = votes.get(int(t), 0) + 1
         if votes:
             v = max(votes, key=votes.get)
             # первое же число слева - кубки; одинокое маленькое может быть уровнем силы (1-11)
             return v if len(groups) > 1 or v > 11 else None
+        return None                                # первое число не разобрали; следующее - уже уровень силы, его не выдаём за кубки
     return None
+
+
+BADGE_LOBBY = (720, 130, 830, 215)                      # значок ранга бойца: в лобби и на экране бойца
+BADGE_CARD = (35, 385, 145, 510)
+
+
+def has_prime(img, box=BADGE_LOBBY):
+    """Прайм уже взят: значок ранга фиолетовый (до прайма - от коричневого до золотого), а кубки идут заново от нуля."""
+    x1, y1, x2, y2 = box
+    h = cv2.cvtColor(img[y1:y2, x1:x2], cv2.COLOR_BGR2HSV).reshape(-1, 3)
+    c = h[(h[:, 1] > 110) & (h[:, 2] > 60)]
+    if len(c) < 200:
+        return False
+    return bool(((c[:, 0] > 118) & (c[:, 0] < 142)).mean() > 1.5 * ((c[:, 0] < 25) | (c[:, 0] > 172)).mean())
 
 
 # имя: (файл шаблона, область поиска x1,y1,x2,y2 в координатах 1920x1080, куда нажимать)

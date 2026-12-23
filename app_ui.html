@@ -408,7 +408,9 @@ async function sendChat() {
   chatHist.push({role: "user", content: t}, {role: "assistant", content: r.reply});
   addMsg("assistant", r.reply || "(пустой ответ)");
   loadGoal();
-  if (r.applied && Object.keys(r.applied).length) addMsg("sys", r.applied["руки"] ? "Делаю в игре: " + r.applied["руки"] : "Применил настройки: " + JSON.stringify(r.applied));
+  // что модель на самом деле вызвала: видно, сделала она дело или только поговорила
+  const TN = {push: "цель", select_brawler: "выбор бойца", goal: "управление целью", status: "посмотрел статистику", look: "посмотрел на экран", style: "стиль игры", menu: "меню игры"};
+  if ((r.applied || []).length) addMsg("sys", r.applied.map(x => (x.ok ? "✓ " : "✗ ") + (TN[x.tool] || x.tool) + (x.args.brawler ? ": " + x.args.brawler : "") + (x.error ? " - " + x.error : "")).join("\n"));
 }
 let newsSeen = null;
 async function loadGoal() {
