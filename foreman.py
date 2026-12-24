@@ -2,7 +2,7 @@
 
 Порядок: дождаться конца боя -> остановить бота -> лобби -> выбрать бойца -> прочитать кубки -> запустить бота
 -> следить -> на цели остановить -> проверить кубки в лобби -> отчёт в чат -> следующая цель из очереди.
-Нажимает только в меню и только то, что узнал (ADB). Ничего не покупает и не улучшает. Не понял экран -
+Нажимает только в меню и только то, что узнал (ADB). Тратит монеты и очки силы только по просьбе прокачать (account.py), гемы - никогда. Не понял экран -
 ставит цель на паузу, пишет, что случилось, и складывает снимок с журналом в requests/.
 """
 import json
@@ -15,6 +15,7 @@ import urllib.request
 import cv2
 import numpy as np
 
+import account
 import cardnames
 import goals
 import hands
@@ -153,6 +154,7 @@ class Foreman:
         return self.eyes.texts(img)
 
     def tap(self, x, y, what):
+        hands.lock(60)                          # пока нажимаем мы, бот в меню ничего не трогает
         say(f"нажал «{what}» ({x}, {y})")
         self.nav.dev.click(int(x), int(y))
         self.nav.last_tap = time.time()
@@ -179,9 +181,11 @@ class Foreman:
                 self.tap(*NEXT_POS, "Далее / Выйти")
             elif self.nav.handle_reload(img, now) or self.nav.handle_gift(img, now) or self.nav.handle_popup(img, now):
                 pass
+            elif backs and self.nav.tap_outside(img, now):
+                pass                                    # «Назад» уже нажимали, а окно висит - нажимаем мимо него
             else:
                 unknown += 1
-                if unknown >= 8 and backs < 4:          # дали экрану загрузиться - теперь «Назад»
+                if unknown >= (3 if self.nav.dimmed(img) else 8) and backs < 4:          # дали экрану загрузиться - теперь «Назад»
                     say("незнакомый экран - нажал «Назад»")
                     self.nav.dev.keyevent(4)
                     backs, unknown = backs + 1, 5
@@ -576,7 +580,9 @@ class Foreman:
         goals.clear_ask()
         while True:
             try:
-                if not self.run_goal():
+                more = self.run_goal()
+                self.collect()
+                if not more:
                     return
             except Halt:
                 g = self.goal()
@@ -624,6 +630,49 @@ class Foreman:
             self.api("/api/brawler", {"brawler": brawler})
         return {"ok": True, "brawler": brawler, "cups": r["cups"], "prime": r["prime"], "checked": True, "plays": plays}
 
+    def save_strange(self, img, why):
+        """Экран, которого не знаем: снимок в debug/rewards, чтобы потом научить."""
+        try:
+            d = P(os.path.join("debug", "rewards"))
+            os.makedirs(d, exist_ok=True)
+            cv2.imwrite(os.path.join(d, f"{time.strftime('%m%d_%H%M%S')}_{why}.jpg"), img)
+            for old in sorted(os.listdir(d))[:-40]:
+                os.remove(os.path.join(d, old))
+        except OSError:
+            pass
+
+    def collect(self):
+        """Цель закрыта - по дороге забираем накопившиеся награды. Не вышло - не беда, цель уже выполнена."""
+        try:
+            r = account.Keeper(self, say).rewards()
+            say(r["text"])
+            if r["got"]:
+                d = goals.load()
+                goals.news(d, r["text"])
+                goals.save(d)
+        except Exception as e:
+            say(f"награды собрать не вышло: {type(e).__name__}: {e}")
+
+    def once_account(self, what, *a):
+        """Награды или прокачка по просьбе из чата."""
+        self.check = lambda: None
+        self.stop_bot()
+        self.trail = []
+        k = account.Keeper(self, say)
+        return k.rewards() if what == "--rewards" else k.upgrade(a[0], a[1], int(a[2]))
+
+    def once_open(self, place):
+        """Открыть место в меню и прочитать, что там написано."""
+        self.check = lambda: None
+        self.stop_bot()
+        self.go_lobby()
+        if place == "list":
+            self.open_list()
+        elif place != "lobby":
+            self.tap(*{"pass": account.PASS, "road": account.ROAD, "quests": account.QUESTS, "daily": account.DAILY}[place], place)
+            self.sleep(4)
+        return self.once_look()
+
     def once_look(self):
         img = self.shot()
         scr = self.nav.classify(img)[0]
@@ -631,7 +680,7 @@ class Foreman:
                                     "spectator_exit": "погиб, смотрит чужой бой"}.get(scr, "другой экран")}
         if scr == "lobby":
             r |= {"cups": self.cups_here(img), "prime": has_prime(img)}
-        r["texts"] = [t["text"] for t in self.words(img)][:30]
+        r["texts"] = [t["text"] for t in hands.russian(img, self.words(img))][:40]
         return r
 
 
@@ -640,10 +689,12 @@ if __name__ == "__main__":
     if len(sys.argv) > 1:                          # разовое дело: ответ - последняя строка, JSON
         try:
             f = Foreman()
-            r = f.once_select(sys.argv[2]) if sys.argv[1] == "--select" else f.once_look()
+            cmd, rest = sys.argv[1], sys.argv[2:]
+            r = (f.once_select(rest[0]) if cmd == "--select" else f.once_account(cmd, *rest) if cmd in ("--rewards", "--upgrade")
+                 else f.once_open(rest[0]) if cmd == "--open" else f.once_look())
         except Exception as e:
-            r = {"ok": False, "error": str(e) if isinstance(e, Stuck) else f"{type(e).__name__}: {e}"}
-            if sys.argv[1] == "--select":
+            r = {"ok": False, "error": str(e) if isinstance(e, (Stuck, account.Refuse)) else f"{type(e).__name__}: {e}"}
+            if sys.argv[1] in ("--select", "--upgrade", "--rewards"):
                 r["request"] = f.request(r["error"]) if "f" in globals() else None
         finally:
             hands.unlock()

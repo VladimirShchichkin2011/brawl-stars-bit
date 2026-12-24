@@ -26,7 +26,7 @@ import goals
 ROOT = os.path.dirname(os.path.abspath(__file__))
 BOOT = uuid.uuid4().hex      # по нему foreman.py замечает, что приложение перезапустили
 PORT = 8765
-APP = "6.8.1"                 # версия приложения: по ней узнаём, что в фоне осталась старая копия
+APP = "6.9"                   # версия приложения: по ней узнаём, что в фоне осталась старая копия
 PY = os.path.join(ROOT, "yolo-env", "Scripts", "python.exe")
 if not os.path.exists(PY):
     PY = sys.executable.replace("pythonw.exe", "python.exe")
@@ -62,13 +62,14 @@ VERSION_INFO = {
     "v6.7.3": "Доламывает начатый ящик, добивает раненого, а не меняет цель; правильно видит здоровье под щитом",
     "v6.7.4": "Новый танк Булл: дробовик в упор, супер-рывок к врагу, на добивание и для побега",
     "v6.8": "Командир выбирает любого бойца игры: сам читает имена на карточках, листает список и проверяет выбор",
-    "v6.8.1": "Останавливается на прайме: кнопка «Запустить» продолжает цель, а не играет мимо неё (самая новая)",
+    "v6.8.1": "Останавливается на прайме: кнопка «Запустить» продолжает цель, а не играет мимо неё",
+    "v6.9": "Новый танк Фрэнк. Командир собирает награды и прокачивает бойцов, сам входит заново после обрыва связи (самая новая)",
 }
 # семь классов бойцов, как в игре. Новый боец: положить presets/<id>.json и вписать сюда его класс
 CLASSES = [("assassin", "Убийцы"), ("tank", "Танки"), ("marksman", "Снайперы"), ("damage", "Дамаг-диллеры"),
            ("artillery", "Артиллерия"), ("control", "Контроль"), ("support", "Поддержка")]
-BRAWLER_CLASS = {"edgar": "assassin", "el_primo": "tank", "jacky": "tank", "bull": "tank", "shelly": "damage", "gus": "support"}
-BRAWLER_NAMES = {"shelly": "Шелли", "edgar": "Эдгар", "el_primo": "Эль Примо", "jacky": "Джеки", "bull": "Булл", "gus": "Гас"}
+BRAWLER_CLASS = {"edgar": "assassin", "el_primo": "tank", "jacky": "tank", "bull": "tank", "frank": "tank", "shelly": "damage", "gus": "support"}
+BRAWLER_NAMES = {"shelly": "Шелли", "edgar": "Эдгар", "el_primo": "Эль Примо", "jacky": "Джеки", "bull": "Булл", "frank": "Фрэнк", "gus": "Гас"}
 KEEP_ON_SWITCH = ("mode", "auto_menus", "max_matches", "debug_shots", "preview_w", "follow_ally", "brain", "brain_control_every", "hp_flee")
 MODES = ["auto", "aggressive", "defensive", "farm"]
 BOUNDS = {
@@ -355,21 +356,62 @@ def tool_style(a):
     return {"ok": True, "text": f"настройки применены: {ch}"}
 
 
+def busy():
+    if GOAL.running() or BOT.running():
+        return {"ok": False, "error": "сейчас идёт игра, в меню лезть нельзя. Сначала поставь цель на паузу, потом повтори"}
+    return None
+
+
+def tool_rewards(a):
+    return busy() or foreman_once("--rewards", timeout=900)
+
+
+def tool_upgrade(a):
+    return busy() or foreman_once("--upgrade", a["brawler"], a["what"], str(a.get("level") or 11), timeout=600)
+
+
+PLACES = [("pass", r"бра[ву]л+ ?пас|brawl ?pass"), ("road", r"дорог\w* (кубк|славы|троф)|пут\w* к слав"), ("quests", r"квест|задани"),
+          ("daily", r"ежедневн|серия"), ("list", r"список бойц|\bбойцы\b"), ("lobby", r"лобби|главн")]
+
+
+def menu_walk(task):
+    """Свободная прогулка по меню: модель сама решает, что нажать, запреты (магазин, гемы, цены, бой) проверяет код."""
+    import hands
+    import menus
+
+    def ask(q, _img):
+        t = llm_chat([{"role": "user", "content": q}], 60)
+        i = t.find("{")
+        return json.JSONDecoder().raw_decode(t[i:])[0] if i >= 0 else {}
+    nav = menus.MenuNavigator(lambda t: None)
+    nav.save_shots = False
+    h = hands.Hands(nav, ask, sees=False, log=lambda t: agent_log({"event": "menu", "text": t}))
+    _, what = h.run(task, max_steps=10, busy=lambda: BOT.running() or GOAL.running())
+    r = foreman_once("--look", timeout=60)
+    return {"ok": True, "text": f"походил по меню. {what}", "сейчас на экране": r.get("texts"), "экран": r.get("screen"),
+            "note": "картинку ты не видишь. Скажи владельцу, где остановился, и не утверждай, что всё получилось"}
+
+
 def tool_menu(a):
     task = str(a.get("task") or "").strip()[:300]
     if not task:
         return {"ok": False, "error": "не сказано, что сделать"}
+    if re.search(r"наград|забери|собери", task.lower()):
+        return tool_rewards({})
+    b = busy()
+    if b:
+        return b
+    place = next((k for k, rx in PLACES if re.search(rx, task.lower())), None)
+    if place and len(task) < 60:
+        r = foreman_once("--open", place, timeout=240)
+        return r | ({"text": "открыл, вот что там написано (буквы могут быть с ошибками)"} if r.get("ok") else {})
     if re.search(r"бойц|выбра|брав?лер|играть|матч|бой\b", task.lower()) or mentioned(task):
-        return {"ok": False, "error": "бойца выбирает select_brawler, играет push. menu - только почта, задания и бесплатные награды"}
-    if GOAL.running() or BOT.running():
-        return {"ok": False, "error": "сейчас идёт игра, в меню лезть нельзя"}
-    if not CMD.running():
-        return {"ok": False, "error": "руки выключены: нужно нажать «Запустить командира»"}
-    jsave(os.path.join(ROOT, "hands_task.json"), {"t": time.time(), "goal": task})
-    return {"ok": True, "text": "задание передано рукам, но проверить результат я не могу: модель не видит картинку. Пусть владелец посмотрит на экран"}
+        return {"ok": False, "error": "бойца выбирает select_brawler, играет push, прокачивает upgrade. menu - только ходить по меню"}
+    return menu_walk(task)
 
 
 AGENT_TOOLS = {"push": tool_push, "select_brawler": tool_select, "goal": tool_goal, "status": tool_status,
+               "rewards": tool_rewards, "upgrade": tool_upgrade,
                "look": lambda a: foreman_once("--look", timeout=60), "style": tool_style, "menu": tool_menu}
 
 

@@ -23,6 +23,7 @@ ALIASES = {
     "shelly": r"\bшелл?и\b|\bshelly\b",
     "edgar": r"\bэдгар(а|у|ом|е)?\b|\bedgar\b",
     "jacky": r"\bдже[кк]{1,2}и\b|\bjacky\b",
+    "frank": r"\bфр[эе]нк(а|у|ом|е)?\b|\bfrank\b",
     "bull": r"\bбулл?(а|у|ом|е|я|ю|ем)?\b|\bbull\b",
 }
 CLASS_WORDS = {"assassin": r"убийц|асс?асс?ин", "tank": r"\bтанк", "marksman": r"снайпер", "damage": r"дамаг|\bдд\b",

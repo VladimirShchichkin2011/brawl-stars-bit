@@ -12,6 +12,7 @@
 import json
 import os
 import re
+import sys
 import time
 
 import cv2
@@ -38,7 +39,7 @@ for _group, _c in (("аaа@", "a"), ("бб6", "6"), ("вbьъыъ", "b"), ("гr�
 
 MONEY_WORDS = ["купить", "оплатить", "оплата", "покупка", "приобрести", "googleplay", "purchase", "payment"]
 BAD_WORDS = ["магазин", "улучшить", "улучшение", "удалить", "отправить", "привязать", "сбросить", "аккаунта",
-             "пожаловаться", "supercellid", "upgrade", "delete", "account", "report", "пригласить", "сменить", "гемов", "кристаллы"]
+             "разблокировать", "пожаловаться", "supercellid", "upgrade", "delete", "account", "report", "пригласить", "сменить", "гемов", "кристаллы"]
 SHORT_BAD = {"buy", "shop", "send", "gems"}
 SAFE_WORDS = ["получить", "забрать", "играть", "играть снова", "продолжить", "далее", "выйти", "пропустить", "новости", "почта",
               "закрыть", "нажмите", "награда", "награды", "место", "бойцы", "тропа славы", "отмена", "выбрать", "серия побед",
@@ -165,6 +166,33 @@ class Eyes:
         for i, t in enumerate(out):
             t["n"] = i + 1
         return out[:45]
+
+
+def russian(img, texts):
+    """Русские надписи заглавными читаем сами (cardnames.py) и ставим вместо каракулей OCR: модели так понятнее."""
+    if ROOT not in sys.path:                   # копия из versions/: account.py и cardnames.py лежат в главной папке
+        sys.path.append(ROOT)
+    try:
+        import account
+    except ImportError:
+        return texts
+    out = [dict(t) for t in texts]
+    for w in account.ru_words(img):
+        if len(w["text"]) < 3:
+            continue
+        t = next((t for t in out if abs(t["x"] - w["x"]) < t["w"] / 2 + 8 and abs(t["y"] - w["y"]) < t["h"] / 2 + 8), None)
+        if t is None:
+            out.append(dict(w, own=[]))
+        elif not any(c.isdigit() for c in t["text"]) or "own" in t:
+            t.setdefault("own", []).append((w["x"], w["text"]))
+    for t in out:
+        if t.get("own"):
+            t["text"] = " ".join(w for _, w in sorted(t["own"]))
+        t.pop("own", None)
+    out.sort(key=lambda t: (t["y"] // 60, t["x"]))
+    for i, t in enumerate(out):
+        t["n"] = i + 1
+    return out[:60]
 
 
 def signature(img):
@@ -302,7 +330,8 @@ class Hands:
             if unstuck and known:
                 ok, last = True, f"вышел на экран «{known}»"
                 break
-            texts = self.eyes.texts(img)
+            raw = self.eyes.texts(img)
+            texts = russian(img, raw)
             listing = "\n".join(f"{t['n']}. {t['text']} ({t['x']}, {t['y']})" for t in texts) or "(no texts found)"
             q = ASK.format(goal=goal, texts=listing, img="The screenshot is attached.\n" if self.sees else "",
                            hist=("Already done: " + "; ".join(hist[-6:]) + "\n") if hist else "",
@@ -325,7 +354,7 @@ class Hands:
                     hist.append("invalid answer, use the listed format")
                     continue
                 label = t["text"] if t else f"{x},{y}"
-                bad = check_tap(texts, x, y)
+                bad = check_tap(texts, x, y) or check_tap(raw, x, y)       # запрет действует, если его видит хоть одно чтение
                 if bad is None and not unstuck and any(_dist(skel("играть"), skel(q["text"])) <= 0.2 and abs(q["x"] - x) < q["w"] / 2 + 90
                                                        and abs(q["y"] - y) < q["h"] / 2 + 60 for q in texts):
                     bad = "бой запускает только бот, а не руки"

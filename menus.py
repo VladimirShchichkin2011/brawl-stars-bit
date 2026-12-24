@@ -54,6 +54,7 @@ _LOOK = str.maketrans("оаеёрсхукмтнвпгзиОАЕЁРСХУКМТ�
 WIN_RE = re.compile(r"n[o0][6b]e|d[sb6]ea[a4]|y[y4]?[wuш]e?.{0,2}bce[xk]|k[o0]mah?.{1,5}y[y4]?[wuш]")
 _DIGIT = {"g": 6, "b": 6, "6": 6, "s": 5, "z": 2, "q": 9, "i": 1, "l": 1, "|": 1, "!": 1}     # цифра, которую OCR принял за букву
 RELOAD_RE = re.compile(r"epe3a.{0,3}[pr]?y3")           # «ПЕРЕЗАГРУЗИТЬ»
+RELOGIN_RE = re.compile(r"[on]bt.?[op]phb|phb.{1,5}bxo")     # «ПОВТОРНЫЙ ВХОД» (подключение прервано)
 KICK_LIMIT, KICK_WINDOW = 3, 1800.0
 
 
@@ -338,6 +339,12 @@ class MenuNavigator:
         if not self.dialog_open(img) or now - self.last_reload < 20:
             return False
         for t, x, y in self.read(img, (540, 410, 1390, 670), 1.0):
+            if RELOGIN_RE.search(look(t)):                        # пропал интернет или сервер: бот не виноват, выкидыванием не считаем
+                self.last_reload = now
+                self.log("МЕНЮ: подключение прервано - нажимаю «Повторный вход»")
+                self.place, self.place_done = None, True
+                self.tap(x, y, "relogin", img)
+                return True
             if RELOAD_RE.search(look(t)):
                 self.last_reload = now
                 self.kicks = [k for k in self.kicks if now - k < KICK_WINDOW] + [now]
@@ -470,6 +477,22 @@ class MenuNavigator:
             return True                        # подарок открылся, на экране кнопка «ЗАБРАТЬ» / «ПРОДОЛЖИТЬ»
         self.gift_taps += 1
         self.tap(*pos, "gift", img)
+        return True
+
+    @staticmethod
+    def dimmed(img):
+        """Окно поверх потемневшего экрана: по краям почти чёрно, а в середине светло."""
+        v = img.max(axis=2)
+        edge = max(float(np.percentile(e, 97)) for e in (v[:, :60], v[:, -60:], v[:40], v[-40:]))
+        return edge < 16 and float(np.percentile(v[300:800:3, 500:1400:3], 90)) > 90
+
+    def tap_outside(self, img, now):
+        """Праздничное окно «Назад» не слушается, закрывается нажатием мимо него."""
+        if not self.dimmed(img):
+            return False
+        self.last_tap = now
+        self.log("МЕНЮ: окно поверх меню - нажал мимо него, чтобы закрыть")
+        self.dev.click(1816, 557)
         return True
 
     def handle_popup(self, img, now):
@@ -616,6 +639,8 @@ class MenuNavigator:
                 return "popup"
             if not self.battle_fn() and self.handle_unknown(img, now):
                 return "unknown"
+            if not self.battle_fn() and self.backs and now - self.last_tap > 4 and self.tap_outside(img, now):
+                return "popup"
             # «Назад» - только чтобы закрыть окна после матча: итоги уже видели или боя нет давно (а не мигнула надпись)
             after_match = self.after_match(now) and (self.last_result_t > self.last_battle_t or now - self.last_battle_t > 25)
             if (self.allow_back and after_match and not self.battle_fn() and now - self.unknown_since > 12

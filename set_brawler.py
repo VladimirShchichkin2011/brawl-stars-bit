@@ -8,7 +8,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 KEEP = ("mode", "auto_menus", "max_matches", "debug_shots", "preview_w", "follow_ally", "brain", "brain_control_every", "hp_flee")   # это не трогаем
-NAMES = {"shelly": "Шелли", "edgar": "Эдгар", "el_primo": "Эль Примо", "jacky": "Джеки", "bull": "Булл", "gus": "Гас"}
+NAMES = {"shelly": "Шелли", "edgar": "Эдгар", "el_primo": "Эль Примо", "jacky": "Джеки", "bull": "Булл", "frank": "Фрэнк", "gus": "Гас"}
 
 presets = sorted(os.path.splitext(os.path.basename(p))[0] for p in glob.glob(os.path.join(ROOT, "presets", "*.json")))
 choice = sys.argv[1] if len(sys.argv) > 1 else None

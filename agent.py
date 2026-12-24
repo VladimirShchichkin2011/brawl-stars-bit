@@ -1,4 +1,4 @@
-"""Командир-агент (v6.8): модель читает сообщение владельца, сама решает, что делать, и вызывает инструменты.
+"""Командир-агент (v6.9): модель читает сообщение владельца, сама решает, что делать, и вызывает инструменты.
 
 Кто за что отвечает:
   * МОДЕЛЬ понимает просьбу, выбирает инструмент, читает его результат и отвечает своими словами;
@@ -25,16 +25,18 @@ SYSTEM = """Ты - командир бота для игры Brawl Stars. Вла
 - status: подробная статистика: места, победы, кубки за час и за день. args: {}
 - look: что сейчас на экране игры. args: {}
 - style: только манера игры (агрессивнее, осторожнее, ломать ящики). К выбору бойца отношения не имеет. args: {"mode": "aggressive" | "defensive" | "farm" | "auto"}
-- menu: другое дело в меню игры (почта, задания, бесплатная награда). args: {"task": "что сделать"}
+- rewards: собрать ВСЕ готовые бесплатные награды: Бравл Пасс, дорога кубков, дорога старр, квесты, ежедневная серия. args: {}
+- upgrade: прокачать бойца за монеты и очки силы. args: {"brawler": id или имя, "what": "all" | "level" | "gadget" | "star" | "gear" | "hyper"}. level - уровень силы, gadget - гаджет, star - звёздная (пассивная) сила, gear - снаряжение, hyper - гиперзаряд, all - всё по порядку, на что хватит.
+- menu: просто походить по меню игры: открыть и прочитать экран (квесты, Бравл Пасс, почта, новости). args: {"task": "что открыть или сделать"}
 
 Играть и набирать кубки (push) ты умеешь только этими бойцами (id - имя, класс): BRAWLERS. Остальных можешь только выбрать в игре.
-Чего пока нет: прокачка, покупки, сборки, новые бойцы, другие режимы кроме столкновения. Просят - честно скажи, что пока не умеешь, и сделай то, что можешь.
+Чего пока нет: магазин и покупки за гемы или деньги (их ты не делаешь никогда), сборки, новые бойцы, другие режимы кроме столкновения. Просят - честно скажи, что пока не умеешь, и сделай то, что можешь.
 
 Правила:
 1. Не говори, что сделал что-то, пока инструмент не ответил ok: true. Вышла ошибка - скажи, какая.
 2. Числа бери только из результатов инструментов и раздела «Сейчас». Не выдумывай.
 3. Просто вопрос или разговор - отвечай без инструмента, по разделу «Сейчас». Не знаешь - скажи, что не знаешь.
-4. Кубки набирают («пушат»), а прокачивают уровень силы. Прокачивать ты пока не умеешь, не обещай этого.
+4. Кубки набирают («пушат») через push, а прокачивают («вкачивают») уровень силы и вещи через upgrade: это разные дела. Просят и то и другое - сначала upgrade, потом push. Прокачивай только когда просят: монеты назад не вернуть.
 5. Упрекают в ошибке - признай её коротко и предложи, что сделать сейчас.
 
 Примеры:
@@ -44,6 +46,9 @@ SYSTEM = """Ты - командир бота для игры Brawl Stars. Вла
 Владелец: «играй злее» -> {"say": "", "tool": "style", "args": {"mode": "aggressive"}}
 Владелец: «как успехи?» -> {"say": "", "tool": "status", "args": {}}
 Владелец: «запушишь мне прайм на шелли?» -> {"say": "", "tool": "push", "args": {"brawler": "shelly", "cups": 1000}}
+Владелец: «вкачай Фрэнка до 11 силы» -> {"say": "", "tool": "upgrade", "args": {"brawler": "Фрэнк", "what": "level"}}
+Владелец: «купи леону гаджет» -> {"say": "", "tool": "upgrade", "args": {"brawler": "Леон", "what": "gadget"}}
+Владелец: «забери все награды» -> {"say": "", "tool": "rewards", "args": {}}
 Владелец: «сделай паузу» -> {"say": "", "tool": "goal", "args": {"action": "pause"}}
 
 Сейчас:
@@ -56,10 +61,13 @@ NARRATE = """Ты - командир бота для Brawl Stars и пишешь
 
 # слова о сделанном: такие фразы можно говорить, только если инструмент подтвердил
 DONE = re.compile(r"\b(выбрал[аи]?|выбран[аоы]?|запустил[аи]?|запущен[аоы]?|начал[аи]?|начинаю|поставил[аи]?|поставлен[аоы]?|сделал[аи]?|"
-                  r"сделано|готово|переключил[аи]?|включил[аи]?|остановил[аи]?|взят[аоы]?|забрал[аи]?|отменил[аи]?|пушу|запускаю|выбираю|ставлю)\b", re.I)
+                  r"сделано|готово|переключил[аи]?|включил[аи]?|остановил[аи]?|взят[аоы]?|забрал[аи]?|собрал[аи]?|прокачал[аи]?|вкачал[аи]?|улучшил[аи]?|купил[аи]?|отменил[аи]?|пушу|запускаю|выбираю|ставлю)\b", re.I)
 STYLE = re.compile(r"играй|агресс|осторож|злее|смелее|аккуратн|ящик|стиль|манер|режим|дави|прячь", re.I)
-TOOLS = ("push", "select_brawler", "goal", "status", "look", "style", "menu")
-ACTIONS = ("push", "select_brawler", "goal", "style", "menu")
+TOOLS = ("push", "select_brawler", "goal", "status", "look", "style", "menu", "rewards", "upgrade")
+ACTIONS = ("push", "select_brawler", "goal", "style", "menu", "rewards", "upgrade")
+UPGRADE = re.compile(r"прокач|вкач|\bкача|улучш|ап(ни|грейд)|купи|повыс|подними|возьми", re.I)
+WHAT = {"gadget": r"г[ао]д?джет|газет", "star": r"зв[её]здн\w* сил|пассив|\bзс\b", "gear": r"снаряжен|\bгир|шестер", "hyper": r"гипер",
+        "level": r"уровен|уровн|\d+\s*(-?\w{1,2})?\s*сил|сил[ыу]\s*до|до\s*\d{1,2}\b(?!\d)|\bлвл"}
 
 
 def parse(text):
@@ -99,7 +107,17 @@ class Agent:
         """Причина не выполнять вызов или None. said - что владелец писал в последних сообщениях."""
         if tool not in TOOLS:
             return f"нет инструмента «{tool}», есть только: {', '.join(TOOLS)}"
-        if tool in ("push", "select_brawler"):
+        if tool == "upgrade":                          # тратим монеты: просьба должна быть от владельца, и вещь - та, что он назвал
+            if not UPGRADE.search(message) and not (len(message) < 40 and UPGRADE.search(said)):
+                return "владелец не просил прокачивать или покупать. Без просьбы монеты не трать"
+            named = [k for k, rx in WHAT.items() if re.search(rx, message, re.I)]
+            if len(named) > 1 and "level" in named:
+                named = [k for k in named if k != "level" or re.search(r"уров|лвл|сил[ыу] до", message, re.I)]
+            w = str(args.get("what") or "all").strip().lower()
+            args["what"] = named[0] if len(named) == 1 else w if w in (named or (*WHAT, "all")) else named[0] if named else "all"
+            lv = re.search(r"до\s*(\d{1,2})\b", message)
+            args["level"] = int(lv.group(1)) if lv and 2 <= int(lv.group(1)) <= 11 else 11
+        if tool in ("push", "select_brawler", "upgrade"):
             b = str(args.get("brawler") or "").strip().lower()
             b = next((k for k, n in self.names.items() if b in (k, n.lower())), b)
             if b not in self.names:                    # «булла», «Bulla», «leonа»: понимаем и с ошибками
@@ -160,8 +178,8 @@ class Agent:
                         rest = self.left(done, message)
                         if rest:
                             res = dict(res, next=f"владелец назвал ещё {', '.join(self.brawlers[b] for b in rest)}: вызови push и для {rest[0]}")
-                        if re.search(r"прокач|улучш", message, re.I):
-                            res = dict(res, note="прокачку (уровень силы) ты пока НЕ умеешь, скажи это владельцу: пушить будешь на том уровне, что есть")
+                        if re.search(r"прокач|вкач|улучш", message, re.I) and not any(d[0] == "upgrade" for d in done):
+                            res = dict(res, note="прокачку ты не делал, а теперь цель уже выполняется. Скажи владельцу честно: прокачаешь, когда он поставит паузу")
                     self.log({"event": "agent_tool", "tool": a["tool"], "args": a["args"], "result": res})
                 msgs += [{"role": "assistant", "content": json.dumps({"say": "", "tool": a["tool"], "args": a["args"]}, ensure_ascii=False)},
                          {"role": "user", "content": f"РЕЗУЛЬТАТ {a['tool']}: {json.dumps(res, ensure_ascii=False)[:1500]}\n"
@@ -201,8 +219,11 @@ class Agent:
         if early and ok and all(d[0] == "push" for d in ok) and not re.search(r"\b(не|ещё не|когда|как только|пока)\b[^.!?]{0,30}$", say[:early.start()], re.I):
             return f"ты пишешь «{early.group(0)}», но работа только началась: боец ещё не выбран и кубки не набраны. Скажи, что приступаешь"
         up = re.search(r"прокач\w*|улучш\w*", say, re.I)
-        if up and any(d[0] == "push" for d in ok) and not re.search(r"\bне\b", say, re.I):
-            return "прокачку ты не умеешь, не обещай её. Ты будешь набирать кубки"
+        if up and any(d[0] == "push" for d in ok) and not any(d[0] == "upgrade" for d in done) and not re.search(r"\bне\b", say, re.I):
+            return "ты никого не прокачивал, не говори об этом. Ты будешь набирать кубки"
+        bad_up = next((d for d in done if d[0] == "upgrade" and not d[2].get("ok")), None)
+        if bad_up and up and not re.search(r"\bне\b|\bнет\b|нечего|уже", say, re.I):
+            return f"прокачка не получилась: {bad_up[2].get('error')}. Скажи об этом прямо"
         if acted and not ok and not re.search(r"\bне\b|\bне(т|льзя)\b|ошибк", say, re.I):
             return f"действие не получилось: {acted[0][2].get('error')}. Скажи об этом прямо"
         known = numbers(self.state() + message + "1000" + json.dumps([d[2] for d in done], ensure_ascii=False))
