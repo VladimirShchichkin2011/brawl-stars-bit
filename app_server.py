@@ -26,7 +26,7 @@ import goals
 ROOT = os.path.dirname(os.path.abspath(__file__))
 BOOT = uuid.uuid4().hex      # по нему foreman.py замечает, что приложение перезапустили
 PORT = 8765
-APP = "6.8"                 # версия приложения: по ней узнаём, что в фоне осталась старая копия
+APP = "6.8.1"                 # версия приложения: по ней узнаём, что в фоне осталась старая копия
 PY = os.path.join(ROOT, "yolo-env", "Scripts", "python.exe")
 if not os.path.exists(PY):
     PY = sys.executable.replace("pythonw.exe", "python.exe")
@@ -61,7 +61,8 @@ VERSION_INFO = {
     "v6.7.2": "Гас: меньше бьёт в стены и дёргается, не идёт к врагу за кубиком, уходит от невидимых врагов, не мечется в газу",
     "v6.7.3": "Доламывает начатый ящик, добивает раненого, а не меняет цель; правильно видит здоровье под щитом",
     "v6.7.4": "Новый танк Булл: дробовик в упор, супер-рывок к врагу, на добивание и для побега",
-    "v6.8": "Командир выбирает любого бойца игры: сам читает имена на карточках, листает список и проверяет выбор (самая новая)",
+    "v6.8": "Командир выбирает любого бойца игры: сам читает имена на карточках, листает список и проверяет выбор",
+    "v6.8.1": "Останавливается на прайме: кнопка «Запустить» продолжает цель, а не играет мимо неё (самая новая)",
 }
 # семь классов бойцов, как в игре. Новый боец: положить presets/<id>.json и вписать сюда его класс
 CLASSES = [("assassin", "Убийцы"), ("tank", "Танки"), ("marksman", "Снайперы"), ("damage", "Дамаг-диллеры"),
@@ -181,14 +182,14 @@ def my_brawlers():
     return {b: BRAWLER_NAMES.get(b, b) for b in ids}
 
 
-def goal_run():
+def goal_run(version="", yolo_name=""):
     """Запустить исполнителя активной цели."""
     d = goals.load()
     g = d["active"]
     if not g or GOAL.running():
         return
     yolo = sorted(os.path.basename(p) for p in glob.glob(os.path.join(ROOT, "models", "*.pt")))
-    g.update(status="start", why=None, version=newest_version(), yolo=yolo[-1] if yolo else "")
+    g.update(status="start", why=None, version=version or newest_version(), yolo=yolo_name or (yolo[-1] if yolo else ""))
     goals.save(d)
     goals.clear_ask()
     GOAL.start([os.path.join(ROOT, "foreman.py")], info=g["brawler"])
@@ -412,6 +413,72 @@ def goal_state():
             # новость, которую модель ещё пересказывает, придержим (не дольше минуты)
             "news": [dict(n, text=SAID.get(n["id"], n["text"])) for n in d["news"][-10:]
                      if n["id"] in SAID or time.time() - time.mktime(time.strptime(n["t"], "%Y-%m-%d %H:%M:%S")) > 65], "running": GOAL.running(), "text": goals.describe(d, my_brawlers())}
+
+
+def goal_on_start(req):
+    """Нажали «Запустить бота», а на этого же бойца есть цель на паузе - продолжаем цель. Раньше бот просто играл мимо
+    неё и не остановился на прайме. -> текст для владельца или None (цели нет, играем просто так)."""
+    if req.get("by") == "goal":
+        return None
+    for _ in range(40):                            # исполнитель ещё ставит паузу после «Стоп»
+        g = goals.load()["active"]
+        if not GOAL.running() or not g or g["status"] in goals.RUN:
+            break
+        time.sleep(0.5)
+    if not g:
+        return None
+    nm = my_brawlers().get(g["brawler"], g["brawler"])
+    if GOAL.running():
+        return f"и так выполняет цель: {nm}, {g['target']} кубков"
+    if g["status"] != "paused" or jload(CFG, {}).get("brawler") != g["brawler"]:
+        return None
+    d = goals.load()
+    goals.news(d, f"Продолжаю цель: {nm}, {g['target']} кубков. Дойду до неё и остановлюсь. Нужно играть без цели - нажми «Снять цель».")
+    goals.save(d)
+    goal_run(os.path.basename(str(req.get("version") or "")), os.path.basename(str(req.get("yolo") or "")))
+    return f"продолжает цель: {nm}, {g['target']} кубков"
+
+
+def goal_close_reached():
+    """Цель стояла на паузе, а кубки уже набраны (бота включали мимо цели): останавливаем бота и пишем отчёт."""
+    d = goals.load()
+    g = d["active"]
+    if not g or g["status"] != "paused" or GOAL.running():
+        return False
+    r = goals.reached(g)
+    if not r:
+        return False
+    same = jload(CFG, {}).get("brawler") == g["brawler"]
+    if BOT.running() and same:
+        if jload(os.path.join(ROOT, "status.json"), {}).get("in_battle"):
+            return False                           # бой доигрываем, новый бот уже не начнёт (goals.hold)
+        BOT.stop(graceful_key=0x78)
+    ts, rows = r
+    nm, best = my_brawlers().get(g["brawler"], g["brawler"]), goals.estimate(g)
+    s = goals.summary(g, rows)
+    mins = round((ts - g["started"]) / 60) if g.get("started") else 0
+    over = len(goals.results_since(g["brawler"], g.get("started") or 0)) - len(rows)
+    text = (f"{'Прайм взят' if g['target'] == goals.PRIME else 'Цель выполнена'}! {nm}: было {g['first']}, цель {g['target']} набрал в "
+            f"{time.strftime('%H:%M', time.localtime(ts))}. Матчей: {s['matches']}, побед: {s['wins']}. Времени ушло: {mins // 60} ч {mins % 60} мин.")
+    if over > 0:
+        text += f" После этого сыграл ещё матчей: {over}, теперь {best}. Цель закрыл."
+    d = goals.load()
+    goals.news(d, text)
+    d["history"].append(dict(d["active"], status="done", ended=ts, result=dict(s, cups=best)))
+    d["active"] = d["queue"].pop(0) if d["queue"] else None
+    if d["active"]:
+        d["active"].update(status="paused", why="ждёт, пока ты запустишь бота")
+    goals.save(d)
+    return True
+
+
+def goal_watch():
+    while True:
+        time.sleep(5)
+        try:
+            goal_close_reached()
+        except Exception as e:
+            print(f"проверка цели: {type(e).__name__}: {e}")
 
 
 def goal_after_restart():
@@ -639,6 +706,9 @@ class H(BaseHTTPRequestHandler):
         path = self.path
         try:
             if path == "/api/bot/start":
+                note = goal_on_start(req)
+                if note:
+                    return self._send(200, {"ok": True, "msg": note, "goal": True})
                 ver = req.get("version") or "v5"
                 script = os.path.join(ROOT, "versions", ver, "bot.py")
                 if not os.path.exists(script):
@@ -795,6 +865,7 @@ def main():
         return
     goal_after_restart()
     threading.Thread(target=narrator, daemon=True).start()
+    threading.Thread(target=goal_watch, daemon=True).start()
     threading.Thread(target=watch_update, args=(srv, born), daemon=True).start()
     if "--no-window" not in sys.argv:
         threading.Timer(0.5, open_window).start()

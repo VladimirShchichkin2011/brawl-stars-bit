@@ -433,6 +433,8 @@ class Foreman:
         if g.get("first") is None and prime and g["target"] >= goals.PRIME and not g.get("again"):
             self.put(first=c, started=time.time(), had_prime=True)      # прайм взяли раньше, заново его брать не нужно
             return True
+        if prime and g.get("prime0") is False and g.get("first") is not None and g["target"] >= goals.PRIME:
+            return True                                   # прайм взяли, пока цель стояла на паузе: вторую тысячу не пушим
         self.put(prime0=g.get("prime0", prime))
         kw = {"base": {"t": time.time(), "cups": c}}
         if g.get("first") is None:

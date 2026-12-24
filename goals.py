@@ -154,6 +154,9 @@ def estimate(goal, rows=None, lobby=None):
             continue
         step = c + (r.get("delta") or 0)
         tr = r.get("trophies")
+        if isinstance(tr, int) and step >= PRIME - 2 and abs(tr + PRIME - step) <= 40:
+            c, odd = tr + PRIME, None                    # прайм взят, игра считает заново: «296» - это 1296
+            continue
         c = tr if isinstance(tr, int) and abs(tr - step) <= 40 else step
         if odd is not None:
             odd += r.get("delta") or 0
@@ -165,6 +168,21 @@ def estimate(goal, rows=None, lobby=None):
     return max(0, c)
 
 
+def reached(g):
+    """Когда цель была достигнута: (время, строки матчей до этого момента) или None. Нужна, если играли мимо цели."""
+    base = g.get("base")
+    if not base or g.get("first") is None:
+        return None
+    rows = results_since(g["brawler"], base["t"])
+    c = estimate(g)
+    if c is None or c < g["target"] and not any((estimate(g, rows[:i + 1], {}) or 0) >= g["target"] for i in range(len(rows))):
+        return None
+    for i, r in enumerate(rows):
+        if estimate(g, rows[:i + 1], {}) >= g["target"]:
+            return r["ts"], [q for q in results_since(g["brawler"], g.get("started") or base["t"]) if q["ts"] <= r["ts"]]
+    return time.time(), results_since(g["brawler"], g.get("started") or base["t"])
+
+
 def hold(margin=0):
     """Бот спрашивает перед новым боем: цель достигнута или просили остановиться? Тогда в бой не идём."""
     g = load()["active"]
@@ -174,7 +192,8 @@ def hold(margin=0):
         return "остановка по просьбе"
     if g["status"] in ("stopping", "finish"):
         return "остановка по просьбе" if g["status"] == "stopping" else "цель достигнута"
-    if g["status"] == "push":
+    # цель на паузе, а бота включили просто так, на том же бойце: до цели всё равно играем не дольше
+    if g["status"] == "push" or g["status"] == "paused" and jload(P("config.json"), {}).get("brawler") == g["brawler"]:
         c = estimate(g)
         if c is not None and c + margin >= g["target"]:
             return f"цель достигнута: {c} из {g['target']}"
