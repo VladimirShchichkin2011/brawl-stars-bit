@@ -26,7 +26,7 @@ import goals
 ROOT = os.path.dirname(os.path.abspath(__file__))
 BOOT = uuid.uuid4().hex      # по нему foreman.py замечает, что приложение перезапустили
 PORT = 8765
-APP = "6.9"                   # версия приложения: по ней узнаём, что в фоне осталась старая копия
+APP = "6.9.1"                 # версия приложения: по ней узнаём, что в фоне осталась старая копия
 PY = os.path.join(ROOT, "yolo-env", "Scripts", "python.exe")
 if not os.path.exists(PY):
     PY = sys.executable.replace("pythonw.exe", "python.exe")
@@ -63,7 +63,8 @@ VERSION_INFO = {
     "v6.7.4": "Новый танк Булл: дробовик в упор, супер-рывок к врагу, на добивание и для побега",
     "v6.8": "Командир выбирает любого бойца игры: сам читает имена на карточках, листает список и проверяет выбор",
     "v6.8.1": "Останавливается на прайме: кнопка «Запустить» продолжает цель, а не играет мимо неё",
-    "v6.9": "Новый танк Фрэнк. Командир собирает награды и прокачивает бойцов, сам входит заново после обрыва связи (самая новая)",
+    "v6.9": "Новый танк Фрэнк. Командир собирает награды и прокачивает бойцов, сам входит заново после обрыва связи",
+    "v6.9.1": "Пуш до любого числа кубков: до 1500, до второго прайма, «ещё 200». Награды на дороге кубков, экран нового скина (самая новая)",
 }
 # семь классов бойцов, как в игре. Новый боец: положить presets/<id>.json и вписать сюда его класс
 CLASSES = [("assassin", "Убийцы"), ("tank", "Танки"), ("marksman", "Снайперы"), ("damage", "Дамаг-диллеры"),
@@ -201,7 +202,7 @@ def goal_propose(who, target, note=""):
     who = [b for b in who if b in names]
     if not who:
         return "Этого бойца я пока не умею. Сейчас умею: " + ", ".join(names.values()) + ". Новых научусь заводить в v6.9."
-    if not 1 <= target <= 3000:
+    if target < 1:
         return "Не понял, до скольки кубков играть. Напиши, например: «запушь Гаса до 1000»."
     new = [goals.new_goal(b, target) for b in who]
     label = ", ".join(names[b] for b in who)
@@ -232,7 +233,7 @@ def goal_control(cmd, text=""):
             g["selected"] = True
             goals.save(d)
         goal_run()
-        return f"Начинаю: {names.get(g['brawler'], g['brawler'])}, {g['target']} кубков. Буду писать сюда, как идут дела."
+        return f"Начинаю: {names.get(g['brawler'], g['brawler'])}, {goals.aim(g)}. Буду писать сюда, как идут дела."
     if cmd == "no" and g["status"] == "proposed" or cmd == "cancel" and not GOAL.running():
         d["active"], d["queue"] = None, []
         goals.save(d)
@@ -267,43 +268,58 @@ def mentioned(text):
 
 def foreman_once(*args, timeout=240):
     """Разовое дело исполнителя: выбрать бойца или посмотреть на экран. Ответ - JSON последней строкой."""
-    try:
-        r = subprocess.run([PY, os.path.join(ROOT, "foreman.py"), *args], cwd=ROOT, capture_output=True, timeout=timeout,
-                           env=dict(os.environ, BS_ROOT=ROOT, PYTHONIOENCODING="utf-8"), creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0)
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "error": f"не уложился в {timeout} секунд и остановился. Боец мог остаться прежним, посмотри на экран игры"}
-    lines = r.stdout.decode("utf-8", "replace").strip().splitlines()
-    try:
-        return json.loads(lines[-1])
-    except (IndexError, ValueError):
-        return {"ok": False, "error": "исполнитель не ответил: " + r.stderr.decode("utf-8", "replace").strip()[-200:]}
+    # Вывод - в файл, а не в трубу: исполнитель может запустить службу adb, она живёт дальше и держит трубу открытой,
+    # и приложение ждало бы её 15 минут, хотя работа давно сделана. Заодно остаётся журнал: что нажимали.
+    out = os.path.join(ROOT, "app_once_out.txt")
+    with open(out, "wb") as f:
+        p = subprocess.Popen([PY, "-u", os.path.join(ROOT, "foreman.py"), *args], cwd=ROOT, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT,
+                             env=dict(os.environ, BS_ROOT=ROOT, PYTHONIOENCODING="utf-8"), creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0)
+        try:
+            p.wait(timeout)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            return {"ok": False, "error": f"не уложился в {timeout} секунд и остановился. Посмотри на экран игры, на чём застрял"}
+    with open(out, encoding="utf-8", errors="replace") as f:
+        lines = f.read().strip().splitlines()
+    for line in reversed(lines[-5:]):
+        try:
+            r = json.loads(line)
+            if isinstance(r, dict):
+                return r
+        except ValueError:
+            continue
+    return {"ok": False, "error": "исполнитель не ответил: " + " ".join(lines[-3:])[-200:]}
 
 
 def tool_push(a):
     b, names, d = a["brawler"], my_brawlers(), goals.load()
-    try:
-        target = int(a.get("cups") or goals.PRIME)
-    except (TypeError, ValueError):
-        target = goals.PRIME
-    if not 1 <= target <= 1000:
-        return {"ok": False, "error": "кубков может быть от 1 до 1000: после 1000 игра ставит прайм и считает заново"}
+
+    def num(v):
+        try:
+            return int(float(str(v).strip().lstrip("+") or 0))
+        except ValueError:
+            return 0
+    more, target = num(a.get("more")), num(a.get("cups")) or goals.PRIME
+    if more < 0 or target < 1:
+        return {"ok": False, "error": "кубки можно только набирать: число должно быть больше нуля"}
     g = d["active"]
-    if g and g["brawler"] == b and g["target"] == target and g["status"] in goals.OPEN:
+    if g and not more and g["brawler"] == b and g["target"] == target and g["status"] in goals.OPEN:
         if GOAL.running():
             return {"ok": True, "text": "эта цель уже выполняется. " + goals.describe(d, names)}
         goal_run()
         return {"ok": True, "text": f"продолжаю прежнюю цель: {names[b]}, {target} кубков"}
-    new = goals.new_goal(b, target)
+    new = goals.new_goal(b, target, more or None)
+    aim = goals.aim(new)
     if g and GOAL.running():
-        if any(q["brawler"] == b for q in d["queue"]):
-            return {"ok": True, "text": f"{names[b]} уже стоит в очереди"}
+        if any(q["brawler"] == b and (q["target"], q.get("more")) == (new["target"], new["more"]) for q in d["queue"]):
+            return {"ok": True, "text": f"{names[b]} ({aim}) уже стоит в очереди"}
         d["queue"].append(new)
         goals.save(d)
-        return {"ok": True, "text": f"{names[b]} поставлен в очередь, сейчас выполняется {names.get(g['brawler'])}"}
+        return {"ok": True, "text": f"{names[b]} ({aim}) поставлен в очередь, сейчас выполняется {names.get(g['brawler'])}"}
     d["active"] = new                             # прежняя цель стояла на паузе или ждала ответа - новая важнее
     goals.save(d)
     goal_run()
-    return {"ok": True, "text": f"цель принята: {names[b]} до {target} кубков. Работа только началась: сейчас будет выход в лобби, выбор бойца и "
+    return {"ok": True, "text": f"цель принята: {names[b]}, {aim if more else 'до ' + aim}. Работа только началась: сейчас будет выход в лобби, выбор бойца и "
             "проверка, потом бои. Боец ещё НЕ выбран, о каждом шаге придёт отдельное сообщение. Мышь и клавиатуру не трогать"}
 
 
@@ -313,7 +329,7 @@ def tool_select(a):
     r = foreman_once("--select", a["brawler"], timeout=420)
     if r.get("ok"):
         n = cardnames.ALL.get(a["brawler"], a["brawler"])
-        r["text"] = f"боец {n} выбран в игре и проверен по экрану" + (f", кубков {r['cups']}" if r.get("cups") is not None else "") + (", прайм у него уже есть (кубки идут заново)" if r.get("prime") else "")
+        r["text"] = f"боец {n} выбран в игре и проверен по экрану" + (f", всего кубков {r['cups']}" if r.get("cups") is not None else "") + (f" (в игре это {goals.primes(r['cups'])})" if (r.get("cups") or 0) >= goals.PRIME else "")
     if r.get("ok") and not r.get("plays"):
         r["text"] += ". Играть за него бот пока не умеет: нет настроек боя, поэтому запускать бота с ним не стоит. Скажи об этом владельцу"
     return r
@@ -471,14 +487,14 @@ def goal_on_start(req):
         return None
     nm = my_brawlers().get(g["brawler"], g["brawler"])
     if GOAL.running():
-        return f"и так выполняет цель: {nm}, {g['target']} кубков"
+        return f"и так выполняет цель: {nm}, {goals.aim(g)}"
     if g["status"] != "paused" or jload(CFG, {}).get("brawler") != g["brawler"]:
         return None
     d = goals.load()
-    goals.news(d, f"Продолжаю цель: {nm}, {g['target']} кубков. Дойду до неё и остановлюсь. Нужно играть без цели - нажми «Снять цель».")
+    goals.news(d, f"Продолжаю цель: {nm}, {goals.aim(g)}. Дойду до неё и остановлюсь. Нужно играть без цели - нажми «Снять цель».")
     goals.save(d)
     goal_run(os.path.basename(str(req.get("version") or "")), os.path.basename(str(req.get("yolo") or "")))
-    return f"продолжает цель: {nm}, {g['target']} кубков"
+    return f"продолжает цель: {nm}, {goals.aim(g)}"
 
 
 def goal_close_reached():
@@ -500,7 +516,7 @@ def goal_close_reached():
     s = goals.summary(g, rows)
     mins = round((ts - g["started"]) / 60) if g.get("started") else 0
     over = len(goals.results_since(g["brawler"], g.get("started") or 0)) - len(rows)
-    text = (f"{'Прайм взят' if g['target'] == goals.PRIME else 'Цель выполнена'}! {nm}: было {g['first']}, цель {g['target']} набрал в "
+    text = (f"{goals.title(g['target'])}! {nm}: было {g['first']}, цель {g['target']} набрал в "
             f"{time.strftime('%H:%M', time.localtime(ts))}. Матчей: {s['matches']}, побед: {s['wins']}. Времени ушло: {mins // 60} ч {mins % 60} мин.")
     if over > 0:
         text += f" После этого сыграл ещё матчей: {over}, теперь {best}. Цель закрыл."

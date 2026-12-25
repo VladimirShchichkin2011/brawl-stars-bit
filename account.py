@@ -333,8 +333,9 @@ class Keeper:
         return None
 
     def through(self, home, what):
-        """После нажатия на награду: досмотреть открытие (коробки и звёзды открываются нажатиями в середину) и вернуться."""
-        f, calm = self.f, 0
+        """После нажатия на награду: досмотреть открытие (коробки и звёзды открываются нажатиями в середину) и вернуться.
+        -> сколько раз видели чужой экран (0 - награда ничего не показала)."""
+        f, calm, away = self.f, 0, 0
         for i in range(45):
             f.sleep(1.1)
             img = f.shot()
@@ -342,9 +343,13 @@ class Keeper:
             if w in (home, "lobby"):
                 calm += 1
                 if calm >= 2:
-                    return True
+                    return away
                 continue
-            calm = 0
+            calm, away = 0, away + 1
+            go = next((t for t in ru_words(img) if min(near(c, t["text"]) for c in ("ПРОДОЛЖИТЬ", "ДАЛЕЕ", "ПОНЯТНО", *CLAIM)) <= 0.2), None)
+            if go and not self.price_near(img, go):     # новый скин и подобное: кнопка вместо нажатия в середину
+                f.tap(go["x"], go["y"], go["text"])
+                continue
             if self.money_screen(img):
                 f.save_strange(img, "money")
                 f.nav.dev.keyevent(4)
@@ -358,15 +363,27 @@ class Keeper:
         got = 0
         for _ in range(12):
             b = next((t for t in ru_words(img) if min(near(c, t["text"]) for c in CLAIM) <= 0.2), None)
-            if b is None or self.numbers(img, (b["x"] - 200, b["y"] - 70, b["x"] + 200, b["y"] + 80)):
-                return got                              # рядом цифры - вдруг цена, такое не трогаем
+            if b is None or self.price_near(img, b):
+                return got
+            place = lambda i: hands.signature(i[max(0, b["y"] - 330):b["y"] - 40, max(0, b["x"] - 130):b["x"] + 130]) if b["y"] > 120 else None
+            old = place(img)
             self.f.tap(b["x"], b["y"], b["text"])
-            self.through(home, what)
+            away = self.through(home, what)
             img = self.f.shot()
-            if any(abs(t["x"] - b["x"]) < 25 and abs(t["y"] - b["y"]) < 25 and near(b["text"], t["text"]) <= 0.2 for t in ru_words(img)):
-                return got                              # кнопка на месте - значит, не забралось, врать не будем
+            stays = any(abs(t["x"] - b["x"]) < 25 and abs(t["y"] - b["y"]) < 25 and near(b["text"], t["text"]) <= 0.2 for t in ru_words(img))
+            # кнопка на том же месте - это либо следующая награда (дорога подвинулась), либо не забралось: смотрим, сменилась ли картинка
+            if stays and not away and (old is None or hands.sig_dist(old, place(img)) < 8):
+                self.f.save_strange(img, home)
+                return got
             got += 1
         return got
+
+    def price_near(self, img, b):
+        """Рядом с кнопкой число (вдруг цена)? Цифры внутри самой надписи не в счёт: OCR читает «ЗАБРАТЬ» как «3A6PATb»."""
+        for t, _, _ in self.f.nav.read(img, (b["x"] - 200, b["y"] - 70, b["x"] + 200, b["y"] + 80), 1.0):
+            if sum(c.isdigit() for c in t) and sum(c.isalpha() for c in t) < 3:
+                return True
+        return False
 
     def nodes(self, img, kind):
         """Дошли, но галочки нет -> [(куда нажать)]. Ещё: что видно на экране (чтобы понять, что листать некуда)."""
@@ -374,7 +391,13 @@ class Keeper:
         if kind == "pass":
             h = hsv(img, 0, 664, 1920, 672)
             y = ((h[..., 0] > 14) & (h[..., 0] < 32) & (h[..., 1] > 150) & (h[..., 2] > 190)).mean(axis=0) > 0.6
+            # жёлтая плашка «30 гемов» стоит сразу за последним взятым уровнем: всё, что правее неё, ещё не наше
+            top = hsv(img, 0, 662, 1920, 667)
+            wide = np.convolve(((top[..., 0] > 14) & (top[..., 0] < 34) & (top[..., 1] > 120) & (top[..., 2] > 170)).mean(axis=0) > 0.4, np.ones(90), "valid") > 82
+            end = int(np.argmax(wide)) if wide.any() else 1920
             for cx in runs(y, 24, 74):
+                if cx > end - 20:
+                    break
                 if not 760 <= cx <= 1700:
                     continue
                 if share(hsv(img, cx - 130, 664, cx - 65, 712), 40, 80, 120, 90) > 0.15:
@@ -405,7 +428,7 @@ class Keeper:
             if self.where(img) != kind:
                 break
             got += self.claim_buttons(img, kind, nm)
-            for _ in range(8):
+            for _ in range(8 if kind == "pass" else 0):      # на дороге кубков всё готовое подписано «ЗАБРАТЬ», гадать не надо
                 img = f.shot()
                 todo, seen = self.nodes(img, kind)
                 if not todo or miss >= 2:

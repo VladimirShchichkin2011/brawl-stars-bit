@@ -161,7 +161,7 @@ class Foreman:
 
     def go_lobby(self, limit=150):
         """Дойти до лобби с любого экрана меню. В бою ждём его конца."""
-        t0, backs, unknown = time.time(), 0, 0
+        t0, backs, unknown, mid, before = time.time(), 0, 0, 0, None
         self.nav.popups = 0
         while time.time() - t0 < limit:
             hands.lock(40)
@@ -185,12 +185,29 @@ class Foreman:
                 pass                                    # «Назад» уже нажимали, а окно висит - нажимаем мимо него
             else:
                 unknown += 1
-                if unknown >= (3 if self.nav.dimmed(img) else 8) and backs < 4:          # дали экрану загрузиться - теперь «Назад»
+                same = before is not None and hands.sig_dist(before, hands.signature(img)) < 12
+                if (same or mid) and mid < 25 and unknown >= 6 and self.press_on(img):
+                    mid, unknown = mid + 1, 5           # «Назад» не помог - похоже, открываются награды
+                    limit = max(limit, now - t0 + 60)
+                elif unknown >= (3 if self.nav.dimmed(img) else 8) and backs < 4:          # дали экрану загрузиться - теперь «Назад»
                     say("незнакомый экран - нажал «Назад»")
+                    before = hands.signature(img)
                     self.nav.dev.keyevent(4)
                     backs, unknown = backs + 1, 5
             self.sleep(2.0)
         raise Stuck("не смог выйти в лобби")
+
+    def press_on(self, img):
+        """Награды после матча открываются нажатием в середину, а «Назад» они не слушают."""
+        T = self.words(img)
+        go = next((t for t in hands.russian(img, T) if min(account.near(c, t["text"].upper()) for c in ("ПРОДОЛЖИТЬ", "ДАЛЕЕ", "ВПЕРЕД", "ПОНЯТНО", *account.CLAIM)) <= 0.2), None)
+        if go and hands.check_tap(T, go["x"], go["y"]) is None:
+            self.tap(go["x"], go["y"], go["text"])
+            return True
+        if hands.check_tap(T, 960, 600) is None and not self.nav.dimmed(img):
+            self.tap(960, 600, "дальше")
+            return True
+        return False
 
     def in_fight(self, img):
         """Надпись «Осталось бойцов / команд» слева сверху."""
@@ -256,6 +273,59 @@ class Foreman:
         near = next((t["text"] for t in T if t is not btn and hands.is_forbidden(t["text"])
                      and abs(t["x"] - btn["x"]) < (t["w"] + btn["w"]) / 2 + 15 and abs(t["y"] - btn["y"]) < (t["h"] + btn["h"]) / 2 + 15), None)
         return {"right": right, "btn": btn, "cups": cups, "prime": has_prime(img, BADGE_CARD), "near": near, "who": min(N, key=N.get) if N else None}
+
+    def primes_on_card(self, img, c):
+        """Сколько праймов у бойца: белая цифра в значке слева внизу карточки. До прайма там рыжий кубок. -> число или None"""
+        x, y = int(c["right"] - 320), int(c["y"] + 30)
+        if x < 40:
+            return None
+        cr = img[y - 32:y + 32, x - 34:x + 34]
+        if cr.shape[:2] != (64, 68):
+            return None
+        h = cv2.cvtColor(cr, cv2.COLOR_BGR2HSV)
+        m = ((h[..., 1] < 60) & (h[..., 2] > 190)).astype(np.uint8)
+        _, _, S, _ = cv2.connectedComponentsWithStats(m)
+        d = sorted(tuple(int(v) for v in s) for s in S[1:] if 18 <= s[3] <= 28 and 6 <= s[2] <= 24 and 10 <= s[1] <= 30 and 8 <= s[0] <= 48)
+        if not d:
+            orange = ((h[..., 0] > 5) & (h[..., 0] < 22) & (h[..., 1] > 150) & (h[..., 2] > 120)).mean()
+            return 0 if orange > 0.07 else None
+        if len(d) == 1 and d[0][2] <= 13:
+            return 1                                    # узкая палочка - единица, для неё OCR не нужен
+        x1, x2, y1, y2 = d[0][0] - 3, d[-1][0] + d[-1][2] + 3, min(q[1] for q in d) - 3, max(q[1] + q[3] for q in d) + 3
+        pic = 255 - m[max(0, y1):y2, max(0, x1):x2] * 255
+        pic = cv2.copyMakeBorder(cv2.resize(pic, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC), 12, 12, 16, 16, cv2.BORDER_CONSTANT, value=255)
+        eng = self.nav._ocr_engine()
+        rec = getattr(eng, "text_recognizer", None) or getattr(eng, "text_rec", None)
+        try:
+            res = rec([cv2.cvtColor(pic, cv2.COLOR_GRAY2BGR)])[0]
+            t = str(res[0][0]).strip()
+        except Exception:
+            return None
+        return int(t) if t.isdigit() and len(t) == len(d) and int(t) > 0 else None
+
+    def primes(self, brawler):
+        """Сходить в список бойцов и посмотреть, сколько у этого праймов."""
+        self.open_list()
+        img, c = self.find(brawler)
+        p = self.primes_on_card(img, c)
+        self.nav.dev.keyevent(4)
+        self.sleep(1.5)
+        self.go_lobby(60)
+        return p
+
+    def total(self, g, shown, primes=None):
+        """Полные кубки. В игре после каждого прайма счёт идёт с нуля: «340» при двух праймах - это 2340."""
+        est = goals.estimate(g) if g.get("base") else None
+        t = goals.align(shown, est) if est is not None else None
+        if t is not None:
+            return t
+        if primes is None:
+            primes = self.primes(g["brawler"])
+        if primes is None:
+            if has_prime(self.shot()):
+                raise Stuck("вижу, что прайм у бойца уже есть, но не смог прочитать, сколько их")
+            primes = 0
+        return primes * goals.PRIME + shown
 
     def list_shot(self, want=None):
         """Снимок списка, когда он перестал ехать: карточки два раза подряд на одних местах."""
@@ -332,6 +402,7 @@ class Foreman:
         self.trail = []
         self.open_list()
         img, c = self.find(brawler)
+        primes = self.primes_on_card(img, c)
         if self.framed(img, c["x"], c["y"]):
             say(f"{up} и так выбран")
         self.tap(c["right"] - 130, c["y"] - 80, up)
@@ -355,11 +426,11 @@ class Foreman:
         got, prime = self.cups_here(img), has_prime(self.shot())
         if card["right"] and None not in (got, card["cups"]) and got == card["cups"] and prime == card["prime"]:
             say(f"проверил: в лобби {up}, кубков {got}")
-            return {"cups": got, "prime": prime}
+            return {"cups": got, "prime": prime, "primes": primes}
         if not self.framed_in_list(brawler):
             raise Stuck(f"нажал «ВЫБРАТЬ» у {up}, но в списке бойцов белая рамка стоит не вокруг него - выбран кто-то другой")
         say(f"проверил по рамке в списке: выбран {up}, кубков {card['cups']}")
-        return {"cups": card["cups"], "prime": card["prime"]}
+        return {"cups": card["cups"], "prime": card["prime"], "primes": primes}
 
     def framed_in_list(self, brawler):
         self.open_list()
@@ -424,22 +495,23 @@ class Foreman:
         wrong = self.wrong_mode(img)
         if wrong:
             raise Stuck(f"в лобби стоит режим «{wrong}», а я умею только столкновение. Выбери столкновение и напиши «продолжи».")
+        primes = None
         if not g.get("selected"):
             self.put(status="select")
-            self.select(g["brawler"])
+            primes = self.select(g["brawler"])["primes"]
             img = self.shot()
             self.put(selected=True)
         c = self.cups_here(img)
         if c is None:
             raise Stuck("не смог прочитать кубки бойца в лобби")
-        prime = has_prime(self.shot())
         g = self.check()
-        if g.get("first") is None and prime and g["target"] >= goals.PRIME and not g.get("again"):
-            self.put(first=c, started=time.time(), had_prime=True)      # прайм взяли раньше, заново его брать не нужно
+        c = self.total(g, c, primes)
+        if g.get("more") and not g["target"]:             # «ещё 200» - теперь знаем, от какого числа считать
+            self.put(target=c + g["more"])
+            g = self.check()
+        if g.get("first") is None and c >= g["target"]:
+            self.put(first=c, started=time.time(), already=True)
             return True
-        if prime and g.get("prime0") is False and g.get("first") is not None and g["target"] >= goals.PRIME:
-            return True                                   # прайм взяли, пока цель стояла на паузе: вторую тысячу не пушим
-        self.put(prime0=g.get("prime0", prime))
         kw = {"base": {"t": time.time(), "cups": c}}
         if g.get("first") is None:
             kw |= {"first": c, "started": time.time(), "mark": {"n": 0, "best": c}, "old": self.old_settings()}
@@ -543,15 +615,12 @@ class Foreman:
         s = goals.summary(g)
         names = {b["id"]: b["name"] for b in self.api("/api/state")["brawlers"]}
         nm, h = names.get(g["brawler"], g["brawler"]), s["minutes"]
-        if g.get("had_prime"):
-            return f"На бойце {nm} прайм уже взят раньше, пушить не нужно. До следующей тысячи у него {cups if cups is not None else '?'} кубков. Боец выбран."
-        if cups is None:
-            cups = max(s["cups"] or 0, g["target"])
-            got = f" Было {g['first']}. В лобби фиолетовый значок прайма, кубки начались заново."
-            body = f" Матчей: {s['matches']}, побед: {s['wins']}, удачных мест: {s['good']}. Времени ушло: {h // 60} ч {h % 60} мин."
-            return f"Прайм взят! {nm}: {cups} кубков.{got}{body}"
+        if g.get("already"):
+            now = f"{g['first']} кубков" + (f" (в игре это {goals.primes(g['first'])})" if g["first"] >= goals.PRIME else "")
+            return f"Пушить нечего: на бойце {nm} уже {now}, а цель была {g['target']}. Назови число больше. Боец выбран."
         got = "" if g.get("first") is None else f" Было {g['first']}, набрал {cups - g['first']:+d}."
-        prime = "Прайм взят" if g["target"] == goals.PRIME else "Цель выполнена"
+        prime = goals.title(g["target"])
+        got += f" В игре это {goals.primes(cups)}." if cups >= goals.PRIME else ""
         body = f" Матчей: {s['matches']}, побед: {s['wins']}, удачных мест: {s['good']}. Времени ушло: {h // 60} ч {h % 60} мин." if s["matches"] else ""
         return f"{prime}! {nm}: {cups} кубков.{got}{body}"
 
@@ -563,13 +632,11 @@ class Foreman:
                 self.stop_bot()
                 img = self.go_lobby()
                 est = goals.estimate(self.goal())
-                c = self.cups_here(img)
                 g = self.goal()
-                if g.get("had_prime"):
-                    return self.close("done", self.report(g, c))
-                # после 1000 кубков игра ставит фиолетовый значок и считает кубки заново: «3» здесь - это и есть прайм
-                if has_prime(self.shot()) and not g.get("prime0") and g["target"] >= goals.PRIME:
-                    return self.close("done", self.report(g, None))
+                if g.get("already"):
+                    return self.close("done", self.report(g, g["first"]))
+                c = self.cups_here(img)
+                c = self.total(g, c) if c is not None else None
                 if c is not None and c < g["target"]:      # счёт разошёлся с игрой - верим игре и играем дальше
                     self.put(f"Проверил в лобби: на самом деле {c} кубков, осталось {g['target'] - c}. Продолжаю.", status="start")
                     continue
@@ -628,7 +695,8 @@ class Foreman:
         plays = os.path.exists(P(os.path.join("presets", brawler + ".json")))
         if plays:
             self.api("/api/brawler", {"brawler": brawler})
-        return {"ok": True, "brawler": brawler, "cups": r["cups"], "prime": r["prime"], "checked": True, "plays": plays}
+        p = r["primes"] if r["primes"] is not None else 1 if r["prime"] else 0
+        return {"ok": True, "brawler": brawler, "cups": None if r["cups"] is None else r["cups"] + p * goals.PRIME, "primes": p, "checked": True, "plays": plays}
 
     def save_strange(self, img, why):
         """Экран, которого не знаем: снимок в debug/rewards, чтобы потом научить."""
@@ -679,7 +747,8 @@ class Foreman:
         r = {"ok": True, "screen": {"lobby": "лобби", "matchmaking": "подбор игроков", "play_again": "итоги матча", "result_exit": "итоги матча",
                                     "spectator_exit": "погиб, смотрит чужой бой"}.get(scr, "другой экран")}
         if scr == "lobby":
-            r |= {"cups": self.cups_here(img), "prime": has_prime(img)}
+            prime = has_prime(img)
+            r |= {"cups_after_prime" if prime else "cups": self.cups_here(img), "prime": prime}
         r["texts"] = [t["text"] for t in hands.russian(img, self.words(img))][:40]
         return r
 

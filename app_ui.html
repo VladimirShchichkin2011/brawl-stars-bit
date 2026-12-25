@@ -423,8 +423,8 @@ async function loadGoal() {
   const g = d.active; goalCard.style.display = g ? "block" : "none"; if (!g) return;
   const c = g.sum.cups, from = g.first ?? 0;
   gName.textContent = g.name + (d.queue.length ? ` (в очереди ещё ${d.queue.length})` : "");
-  gCups.textContent = (c ?? "?") + " / " + g.target;
-  gBar.style.width = c == null ? "0%" : Math.max(2, Math.min(100, Math.round(100 * (c - from) / Math.max(1, g.target - from)))) + "%";
+  gCups.textContent = (c ?? "?") + " / " + (g.target || "+" + g.more);
+  gBar.style.width = c == null ? "0%" : Math.max(2, Math.min(100, Math.round(100 * (c - from) / Math.max(1, (g.target || from + (g.more || 1)) - from)))) + "%";
   gInfo.textContent = d.text;
   const wait = g.status === "proposed", paused = g.status === "paused";
   gGo.style.display = wait || paused ? "" : "none"; gGo.dataset.cmd = wait ? "yes" : "resume"; gGo.textContent = wait ? "▶ Начать" : "▶ Продолжить";
