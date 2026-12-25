@@ -85,13 +85,16 @@ def news(d, text):
     d["news"].append({"id": (d["news"][-1]["id"] + 1) if d["news"] else 1, "t": time.strftime("%Y-%m-%d %H:%M:%S"), "text": text})
 
 
-def new_goal(brawler, target=PRIME, more=None):
-    """target - до скольки кубков. more - «ещё столько-то»: цель посчитает исполнитель, когда увидит кубки в игре."""
-    return {"brawler": brawler, "target": 0 if more else int(target), "more": more, "kind": "showdown", "status": "proposed", "created": time.time()}
+def new_goal(brawler, target=PRIME, more=None, endless=False):
+    """target - до скольки кубков. more - «ещё столько-то»: цель посчитает исполнитель, когда увидит кубки в игре.
+    endless - играть без остановки, пока владелец не скажет «стоп»: кубки ни на что не влияют."""
+    return {"brawler": brawler, "target": 0 if more or endless else int(target), "more": more, "endless": endless, "kind": "showdown", "status": "proposed", "created": time.time()}
 
 
 def aim(g):
-    """Цель словами: «1500 кубков», «ещё 200 кубков»."""
+    """Цель словами: «1500 кубков», «ещё 200 кубков», «без остановки»."""
+    if g.get("endless"):
+        return "без остановки"
     return f"ещё {g['more']} кубков" if g.get("more") and not g["target"] else f"{g['target']} кубков"
 
 
@@ -117,13 +120,19 @@ ORDER = (("перв", 1), ("втор", 2), ("трет", 3), ("четверт", 4
 COUNT = {"два": 2, "три": 3, "четыре": 4, "пять": 5, "шесть": 6, "семь": 7, "восемь": 8, "девять": 9, "десять": 10}
 
 
+ENDLESS = (r"\bбез\s+(всяк\w*\s+|каких\S*\s+)*(лимит|остановк|ограничен|перерыв|конца|предел|числа|цифр)|бесконечн|безлимит|нон.?стоп|non.?stop|\bне\s+останавлива|\bнескончаем|"
+           r"\bпока\s+(я\s+)?(сам\s+)?не\s+(скаж|останов|выключ|напиш|верн|прид|надоест)|\bскольк\w*\s+(сможе|получит|влез|угодно|успе)|\bвечно\b")
+
+
 def wanted(text):
-    """Сколько кубков просят: ("cups", до скольки) или ("more", сколько ещё). Числа нет или их несколько разных - None."""
+    """Сколько кубков просят: ("cups", до скольки), ("more", сколько ещё) или ("endless", True) - без остановки. Числа нет или их несколько разных - None."""
     t = text.lower().replace("ё", "е")
     t = re.sub(r"\bпол(?:тор[ыа]|утора)\s+тысяч\w*", "1500", t)
     t = re.sub(r"\b(\d{1,3})[ .,](\d{3})\b", r"\1\2", t)                                  # «1 500», «1.500»
     t = re.sub(r"\b(\d+(?:[.,]\d+)?)\s*(?:к|k|тыс\w*|косар\w*)\b", lambda m: str(round(float(m.group(1).replace(",", ".")) * 1000)), t)      # «1.5к», «2 тысячи»
     t = re.sub(r"\b(два|три|четыре|пять|шесть|семь|восемь|девять|десять)\s+тыс\w*", lambda m: str(COUNT[m.group(1)] * 1000), t)
+    if re.search(r"\bне\s+(останавлива|тормоз)\w*\s+(на|после|в)\b", t):              # «не останавливайся на 1000»
+        return "endless", True
     found = set()
     for w, n in ORDER:
         if re.search(rf"\b{w}\w*\s+прайм", t):
@@ -137,6 +146,8 @@ def wanted(text):
             continue
         more = re.search(r"(\bеще|\+|\bплюс)\s*(на|хотя бы|где-то|примерно)?\s*$", before) or re.match(r"\s*-?\s*\w*\s*(сверху|сверх|еще)\b", t[m.end(1):])
         found.add(("more" if more else "cups", n))
+    if not found and re.search(ENDLESS, t):
+        return "endless", True
     return found.pop() if len(found) == 1 and all(n > 0 for _, n in found) else None
 
 
@@ -232,7 +243,7 @@ def estimate(goal, rows=None, lobby=None):
 def reached(g):
     """Когда цель была достигнута: (время, строки матчей до этого момента) или None. Нужна, если играли мимо цели."""
     base = g.get("base")
-    if not base or g.get("first") is None:
+    if not base or g.get("first") is None or g.get("endless"):
         return None
     rows = results_since(g["brawler"], base["t"])
     c = estimate(g)
@@ -256,7 +267,7 @@ def hold(margin=0):
     # цель на паузе, а бота включили просто так, на том же бойце: до цели всё равно играем не дольше
     if g["status"] == "push" or g["status"] == "paused" and jload(P("config.json"), {}).get("brawler") == g["brawler"]:
         c = estimate(g)
-        if c is not None and c + margin >= g["target"]:
+        if not g.get("endless") and c is not None and c + margin >= g["target"]:
             return f"цель достигнута: {c} из {g['target']}"
     return None
 
@@ -277,6 +288,8 @@ def describe(d, names):
     st = {"proposed": "жду твоего «да»", "start": "готовлю игру", "select": "выбираю бойца", "push": "играю", "finish": "проверяю кубки",
           "paused": "на паузе", "stopping": "доигрываю матч и остановлюсь"}.get(g["status"], g["status"])
     text = f"Цель: {nm}, {aim(g)}. Сейчас: {st}."
+    if g.get("endless") and s["cups"] is not None:
+        text += f" Кубков {s['cups']}."
     if s["cups"] is not None and g["target"]:
         text += f" Кубков {s['cups']}, осталось {max(0, g['target'] - s['cups'])}."
     if s["matches"]:

@@ -26,7 +26,7 @@ import goals
 ROOT = os.path.dirname(os.path.abspath(__file__))
 BOOT = uuid.uuid4().hex      # по нему foreman.py замечает, что приложение перезапустили
 PORT = 8765
-APP = "6.9.1"                 # версия приложения: по ней узнаём, что в фоне осталась старая копия
+APP = "6.9.2"                 # версия приложения: по ней узнаём, что в фоне осталась старая копия
 PY = os.path.join(ROOT, "yolo-env", "Scripts", "python.exe")
 if not os.path.exists(PY):
     PY = sys.executable.replace("pythonw.exe", "python.exe")
@@ -64,7 +64,8 @@ VERSION_INFO = {
     "v6.8": "Командир выбирает любого бойца игры: сам читает имена на карточках, листает список и проверяет выбор",
     "v6.8.1": "Останавливается на прайме: кнопка «Запустить» продолжает цель, а не играет мимо неё",
     "v6.9": "Новый танк Фрэнк. Командир собирает награды и прокачивает бойцов, сам входит заново после обрыва связи",
-    "v6.9.1": "Пуш до любого числа кубков: до 1500, до второго прайма, «ещё 200». Награды на дороге кубков, экран нового скина (самая новая)",
+    "v6.9.1": "Пуш до любого числа кубков: до 1500, до второго прайма, «ещё 200». Награды на дороге кубков, экран нового скина",
+    "v6.9.2": "Пуш без остановки: «пушь Фрэнка без лимита» - играет, пока не скажешь «стоп» (самая новая)",
 }
 # семь классов бойцов, как в игре. Новый боец: положить presets/<id>.json и вписать сюда его класс
 CLASSES = [("assassin", "Убийцы"), ("tank", "Танки"), ("marksman", "Снайперы"), ("damage", "Дамаг-диллеры"),
@@ -302,13 +303,24 @@ def tool_push(a):
     more, target = num(a.get("more")), num(a.get("cups")) or goals.PRIME
     if more < 0 or target < 1:
         return {"ok": False, "error": "кубки можно только набирать: число должно быть больше нуля"}
-    g = d["active"]
-    if g and not more and g["brawler"] == b and g["target"] == target and g["status"] in goals.OPEN:
+    g, endless = d["active"], bool(a.get("endless")) and not a.get("cups") and not more
+    if endless:
+        target = 0
+    if g and GOAL.running() and g["brawler"] == b and g["status"] in goals.RUN and bool(g.get("endless")) != endless:
+        # тот же боец уже играет: меняем цель на ходу, останавливать бой незачем
+        g.update(endless=endless, target=target if not more else 0, more=more or None)
+        if more:
+            g["base"] = g["first"] = None
+        goals.save(d)
+        return {"ok": True, "text": f"цель поменял на ходу: {names[b]}, {goals.aim(g)}. Бот уже играет"}
+    if g and GOAL.running() and g.get("endless") and g["brawler"] != b:
+        return {"ok": False, "error": f"сейчас {names.get(g['brawler'])} пушится без остановки, и очередь до другого бойца не дойдёт. Пусть владелец сначала напишет «стоп»"}
+    if g and not more and bool(g.get("endless")) == endless and g["brawler"] == b and g["target"] == target and g["status"] in goals.OPEN:
         if GOAL.running():
             return {"ok": True, "text": "эта цель уже выполняется. " + goals.describe(d, names)}
         goal_run()
-        return {"ok": True, "text": f"продолжаю прежнюю цель: {names[b]}, {target} кубков"}
-    new = goals.new_goal(b, target, more or None)
+        return {"ok": True, "text": f"продолжаю прежнюю цель: {names[b]}, {goals.aim(g)}"}
+    new = goals.new_goal(b, target, more or None, endless)
     aim = goals.aim(new)
     if g and GOAL.running():
         if any(q["brawler"] == b and (q["target"], q.get("more")) == (new["target"], new["more"]) for q in d["queue"]):
@@ -319,7 +331,7 @@ def tool_push(a):
     d["active"] = new                             # прежняя цель стояла на паузе или ждала ответа - новая важнее
     goals.save(d)
     goal_run()
-    return {"ok": True, "text": f"цель принята: {names[b]}, {aim if more else 'до ' + aim}. Работа только началась: сейчас будет выход в лобби, выбор бойца и "
+    return {"ok": True, "text": f"цель принята: {names[b]}, {aim if more or endless else 'до ' + aim}. Работа только началась: сейчас будет выход в лобби, выбор бойца и "
             "проверка, потом бои. Боец ещё НЕ выбран, о каждом шаге придёт отдельное сообщение. Мышь и клавиатуру не трогать"}
 
 

@@ -502,6 +502,8 @@ class Foreman:
             img = self.shot()
             self.put(selected=True)
         c = self.cups_here(img)
+        if g.get("endless"):
+            return self.prepare_endless(nm, c, primes)
         if c is None:
             raise Stuck("не смог прочитать кубки бойца в лобби")
         g = self.check()
@@ -522,6 +524,22 @@ class Foreman:
         self.start_bot(self.goal())
         return False
 
+    def prepare_endless(self, nm, c, primes):
+        """Пуш без остановки: кубки нужны только для статистики. Не прочитались - играем и без них."""
+        g, kw = self.check(), {}
+        try:
+            c = self.total(g, c, primes) if c is not None and (primes is not None or g.get("base")) else None
+        except Stuck:
+            c = None
+        if c is not None:
+            kw = {"base": {"t": time.time(), "cups": c}} | ({} if g.get("first") is not None else {"first": c})
+        again = bool(g.get("started"))
+        if not again:
+            kw |= {"started": time.time(), "old": self.old_settings()}
+        self.put(None if again else f"{nm}: пушу без остановки. Закончу, только когда напишешь «стоп».", status="push", **kw)
+        self.start_bot(self.goal())
+        return False
+
     @staticmethod
     def old_settings():
         c = goals.jload(P("config.json"), {})
@@ -536,12 +554,18 @@ class Foreman:
             if s["matches"] != seen or self.in_battle():
                 if seen is not None and s["matches"] != seen:
                     restarts = freezes = 0
-                    say(f"матч {s['matches']}: кубков {s['cups']} из {g['target']}")
+                    say(f"матч {s['matches']}: кубков {s['cups']}, цель: {goals.aim(g)}")
                 seen, quiet_t = s["matches"], time.time()
-            if s["cups"] is not None and s["cups"] >= g["target"]:
+            if not g.get("endless") and not g.get("base"):
+                self.stop_bot()                         # пушили без остановки, а теперь назвали число: сначала узнаем кубки
+                self.put(status="start")
+                return False
+            if not g.get("endless") and s["cups"] is not None and s["cups"] >= g["target"]:
                 return True
             m = g.get("mark") or {"n": 0, "best": s["cups"]}
-            if s["cups"] is not None and s["cups"] > m["best"]:
+            if g.get("endless"):
+                pass                                    # сколько набрал и растут ли кубки - не важно, играем дальше
+            elif s["cups"] is not None and (m["best"] is None or s["cups"] > m["best"]):
                 self.put(mark={"n": s["matches"], "best": s["cups"]})
             elif s["matches"] - m["n"] >= NO_PROGRESS:
                 if g.get("changed"):
@@ -643,8 +667,29 @@ class Foreman:
                 text = self.report(self.goal(), c if c is not None else est)
                 return self.close("done", text + ("" if c is not None else " Число в лобби не прочиталось, это по моему счёту."))
 
+    def halted(self):
+        """Попросили остановиться: выключить бота и закрыть цель или поставить её на паузу."""
+        g = self.goal()
+        if g is None:
+            return
+        if g["status"] == "stopping":
+            self.stop_bot()
+            g = self.goal()
+            s = goals.summary(g)
+            if g.get("after") == "cancel":
+                self.restore(g)
+                d = goals.load()
+                d["history"].append(dict(g, status="cancelled", ended=time.time(), result=s))
+                d["active"], d["queue"] = None, []
+                goals.news(d, f"Остановился. Матчей сыграл {s['matches']}, побед {s['wins']}." + (f" Кубков было {g['first']}, стало {s['cups']}." if None not in (g.get("first"), s["cups"]) else "")
+                           if g.get("endless") else f"Остановился, цель снял. Кубков: {s['cups'] if s['cups'] is not None else 'не знаю'}, матчей сыграл {s['matches']}.")
+                goals.save(d)
+            else:
+                self.put("Пауза, бот выключен. Напиши «продолжи», когда можно.", status="paused", why="ты попросил", selected=False)
+
     def run(self):
         goals.clear_ask()
+        last, fails = 0, 0
         while True:
             try:
                 more = self.run_goal()
@@ -652,22 +697,7 @@ class Foreman:
                 if not more:
                     return
             except Halt:
-                g = self.goal()
-                if g is None:
-                    return
-                if g["status"] == "stopping":
-                    self.stop_bot()
-                    g = self.goal()
-                    s = goals.summary(g)
-                    if g.get("after") == "cancel":
-                        self.restore(g)
-                        d = goals.load()
-                        d["history"].append(dict(g, status="cancelled", ended=time.time(), result=s))
-                        d["active"], d["queue"] = None, []
-                        goals.news(d, f"Остановился, цель снял. Кубков: {s['cups'] if s['cups'] is not None else 'не знаю'}, матчей сыграл {s['matches']}.")
-                        goals.save(d)
-                    else:
-                        self.put("Пауза, бот выключен. Напиши «продолжи», когда можно.", status="paused", why="ты попросил", selected=False)
+                self.halted()
                 return
             except Exception as e:
                 why = str(e) if isinstance(e, Stuck) else f"ошибка {type(e).__name__}: {e}"
@@ -679,6 +709,22 @@ class Foreman:
                 g = self.goal()
                 if g is None:
                     return
+                n = goals.summary(g)["matches"]
+                if g.get("endless") and n:
+                    # без остановки - значит, без остановки: подождать и попробовать снова, а не стоять до утра
+                    fails = 1 if n > last else fails + 1
+                    last = max(n, last)
+                    if fails <= 8:
+                        say(f"{why} - попробую снова через {fails} мин ({fails}-й раз)")
+                        try:
+                            self.put(status="start", selected=False)
+                            for _ in range(fails * 12):
+                                self.check()
+                                self.sleep(5)
+                            continue
+                        except Halt:
+                            self.halted()
+                            return
                 manual = " Можешь сам выбрать этого бойца в игре и написать «продолжи, боец выбран»." if g["status"] == "select" else ""
                 self.put(f"Остановился: {why}.".replace("..", ".") + manual + f" Снимок и журнал лежат в requests/{rid}.", status="paused", why=why)
                 return
