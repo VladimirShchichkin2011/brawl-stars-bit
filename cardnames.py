@@ -208,6 +208,8 @@ def mentioned(message):
     """Каких бойцов назвали в сообщении (любых из игры, с окончаниями и мелкими ошибками)."""
     t, raw = _plain(message), message.lower()
     out = [b for b, r in _RX.items() if r.search(t)]
+    if "bea" not in out and re.search(r"\bбе(а|я|ю|у|е|и|ей|ой)\b", raw):
+        out.append("bea")                                  # «Бея, бее, беей» - так её тоже зовут
     if "berry" in out and not re.search(r"берр|berry", raw):
         out.remove("berry")                                # «бери ворона» - это не Берри
     if "max" in out and not re.search(r"макс(а|у|ом|е)?(?![\w.])(?! *(ур|сил|урон|кубк))|\bmax\b", raw):

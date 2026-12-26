@@ -1,4 +1,4 @@
-"""Brawl Stars bot v6.9.2 (Эль Примо / Шелли / Эдгар / Джеки / Гас / Булл / Фрэнк, правила + настройки из config.json).
+"""Brawl Stars bot v6.9.3 (Эль Примо / Шелли / Эдгар / Джеки / Гас / Булл / Фрэнк / Беа, правила + настройки из config.json).
 
 Видит игру через YOLO (models/bs_v2.pt) + цветовую маску ядовитого газа.
 Жмёт клавиши BlueStacks: WASD, Space - атака (прицельно - правая кнопка мыши), E - супер, Shift - супер без направления, F - гаджет, Q - гиперзаряд.
@@ -10,6 +10,8 @@
   * все числа - в config.json, файл перечитывается на лету (его будет править LLM-тактик);
   * status.json (раз в секунду) и matches.jsonl (итог каждого матча) - данные для тактика.
 
+v6.9.3: Беа, первый снайпер: патрон один ("ammo"), бьёт на 10 блоков, держится дальше Гаса; супер "slow" - рой пчёл,
+замедляет: и в бою, и чтобы оторваться от того, кто догоняет.
 v6.9.2: пуш без остановки: кубки ни на что не влияют, после сбоя исполнитель пробует снова сам.
 v6.9.1: цель - любое число кубков: все кубки полные (прайм и 500 - это 1500), число праймов читаем на карточке бойца.
 v6.9: новый боец Фрэнк (танк): молот достаёт на 6 блоков, но замах долгий, поэтому подходим ближе и бьём наверняка; супер
@@ -193,7 +195,8 @@ DEFAULT_CFG = {
     "shot_range": 8.6,           # прицельный выстрел: дальность в блоках (у Гаса 9.33, оставляем запас)
     "shot_speed": 9.0,           # скорость снаряда, блоков в секунду - для упреждения
     "shot_lead": 0.8,            # какую часть упреждения брать (0 - целиться туда, где враг сейчас)
-    "reload": 1.5,               # перезарядка одного патрона, с (их три) - чтобы не щёлкать впустую
+    "reload": 1.5,               # перезарядка одного патрона, с - чтобы не щёлкать впустую
+    "ammo": 3,                   # сколько патронов у бойца (у Беа - один)
     "ally_shield_every": 15.0,   # Гас: щит союзнику не чаще раза в столько секунд
     "through_walls": False,      # атака проходит сквозь стены (Джеки)
     "hp_resume": 0.70,           # отступаем, пока не восстановится до этого
@@ -1656,7 +1659,7 @@ def main():
                 if n > cfg["shot_range"]:
                     shot_["why"] = " далеко"
                     return False
-                have = min(3.0, ammo[0] + (now - ammo[1]) / cfg["reload"])
+                have = min(float(cfg["ammo"]), ammo[0] + (now - ammo[1]) / cfg["reload"])
                 if have < 1.0:
                     return False
                 tests = [(gx, gy)]
@@ -2097,6 +2100,11 @@ def main():
                 state = f"RETREAT hp={hp:.2f}" if hp is not None else "RETREAT"
                 if cfg["aim"] and not critical and active and enemies_conf and now - last["fire"] > cfg["fire_every"]:
                     fire_at(min(enemies_conf, key=dist_))      # отступаем, но огрызаемся
+                if cfg["super_type"] == "slow" and active and enemies_conf and now - last["super"] > cfg["super_every"]:
+                    ce = min(enemies_conf, key=dist_)          # догоняют - замедляем и уходим
+                    if dist_(ce) < 0.24 and line_to(ce)[0] == "clear":
+                        aim_at(rect, *center(ce))
+                        keys.tap("e"); last["super"] = now
                 if critical:
                     state = f"СПАСАЮСЬ hp={hp_num if hp_num is not None else '?'}"
                     ce = min(enemies_conf, key=dist_) if enemies_conf else None

@@ -26,7 +26,7 @@ import goals
 ROOT = os.path.dirname(os.path.abspath(__file__))
 BOOT = uuid.uuid4().hex      # по нему foreman.py замечает, что приложение перезапустили
 PORT = 8765
-APP = "6.9.2"                 # версия приложения: по ней узнаём, что в фоне осталась старая копия
+APP = "6.9.3"                 # версия приложения: по ней узнаём, что в фоне осталась старая копия
 PY = os.path.join(ROOT, "yolo-env", "Scripts", "python.exe")
 if not os.path.exists(PY):
     PY = sys.executable.replace("pythonw.exe", "python.exe")
@@ -65,13 +65,14 @@ VERSION_INFO = {
     "v6.8.1": "Останавливается на прайме: кнопка «Запустить» продолжает цель, а не играет мимо неё",
     "v6.9": "Новый танк Фрэнк. Командир собирает награды и прокачивает бойцов, сам входит заново после обрыва связи",
     "v6.9.1": "Пуш до любого числа кубков: до 1500, до второго прайма, «ещё 200». Награды на дороге кубков, экран нового скина",
-    "v6.9.2": "Пуш без остановки: «пушь Фрэнка без лимита» - играет, пока не скажешь «стоп» (самая новая)",
+    "v6.9.2": "Пуш без остановки: «пушь Фрэнка без лимита» - играет, пока не скажешь «стоп»",
+    "v6.9.3": "Новый боец Беа, первый снайпер: бьёт издалека и держит дистанцию (самая новая)",
 }
 # семь классов бойцов, как в игре. Новый боец: положить presets/<id>.json и вписать сюда его класс
 CLASSES = [("assassin", "Убийцы"), ("tank", "Танки"), ("marksman", "Снайперы"), ("damage", "Дамаг-диллеры"),
            ("artillery", "Артиллерия"), ("control", "Контроль"), ("support", "Поддержка")]
-BRAWLER_CLASS = {"edgar": "assassin", "el_primo": "tank", "jacky": "tank", "bull": "tank", "frank": "tank", "shelly": "damage", "gus": "support"}
-BRAWLER_NAMES = {"shelly": "Шелли", "edgar": "Эдгар", "el_primo": "Эль Примо", "jacky": "Джеки", "bull": "Булл", "frank": "Фрэнк", "gus": "Гас"}
+BRAWLER_CLASS = {"edgar": "assassin", "el_primo": "tank", "jacky": "tank", "bull": "tank", "frank": "tank", "bea": "marksman", "shelly": "damage", "gus": "support"}
+BRAWLER_NAMES = {"shelly": "Шелли", "edgar": "Эдгар", "el_primo": "Эль Примо", "jacky": "Джеки", "bull": "Булл", "frank": "Фрэнк", "bea": "Беа", "gus": "Гас"}
 KEEP_ON_SWITCH = ("mode", "auto_menus", "max_matches", "debug_shots", "preview_w", "follow_ally", "brain", "brain_control_every", "hp_flee")
 MODES = ["auto", "aggressive", "defensive", "farm"]
 BOUNDS = {
