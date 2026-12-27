@@ -1,4 +1,4 @@
-"""Brawl Stars bot v6.9.3 (Эль Примо / Шелли / Эдгар / Джеки / Гас / Булл / Фрэнк / Беа, правила + настройки из config.json).
+"""Brawl Stars bot v6.9.4 (Эль Примо / Шелли / Эдгар / Джеки / Гас / Булл / Фрэнк / Беа, правила + настройки из config.json).
 
 Видит игру через YOLO (models/bs_v2.pt) + цветовую маску ядовитого газа.
 Жмёт клавиши BlueStacks: WASD, Space - атака (прицельно - правая кнопка мыши), E - супер, Shift - супер без направления, F - гаджет, Q - гиперзаряд.
@@ -10,6 +10,8 @@
   * все числа - в config.json, файл перечитывается на лету (его будет править LLM-тактик);
   * status.json (раз в секунду) и matches.jsonl (итог каждого матча) - данные для тактика.
 
+v6.9.4: бот видит кнопки супера, гаджета и гиперзаряда (Buttons) и жмёт их, только когда они готовы: раньше E вслепую, а нажатие
+на пустой супер игра считает обычным выстрелом - отсюда стрельба в воздух. Через стену не бьём ни врага, ни ящик. Ложные враги (красный забор праздничной карты): стоит и здоровье не убывает - больше туда не бьём (Fakes).
 v6.9.3: Беа, первый снайпер: патрон один ("ammo"), бьёт на 10 блоков, держится дальше Гаса; супер "slow" - рой пчёл,
 замедляет: и в бою, и чтобы оторваться от того, кто догоняет.
 v6.9.2: пуш без остановки: кубки ни на что не влияют, после сбоя исполнитель пробует снова сам.
@@ -339,6 +341,74 @@ def bar_full(L, default):
         return default
     n = np.array([(np.abs(L - x) < 0.0015).sum() for x in L])
     return float(np.median(L[np.abs(L - L[n >= max(6, 0.2 * len(L))].max()) < 0.0015])) if (n >= max(6, 0.2 * len(L))).any() else default
+
+
+class Buttons:
+    """Кнопки справа внизу. Супер: синий кружок - не накоплен, оранжевый - готов. Гаджет: зелёный - готов, серый - нет.
+    sup / gad / hyp: True - готово, False - нет, None - не видно (тогда играем как раньше, вслепую)."""
+    R0, SIDE = 27 / 1920, (0.74, 0.90, 0.72, 0.94)       # радиус кружка и где его искать (доли кадра)
+
+    def __init__(self):
+        self.pos, self.sup, self.gad, self.hyp, self.t = None, None, None, None, -9.0
+
+    @staticmethod
+    def _hsv(img, x, y, r):
+        c = img[max(0, int(y - r)):int(y + r) + 1, max(0, int(x - r)):int(x + r) + 1]
+        return cv2.cvtColor(c, cv2.COLOR_BGR2HSV) if c.size else None
+
+    @staticmethod
+    def _part(q, h1, h2, s1, v1, s2=255, v2=255):
+        return 0.0 if q is None else float(((q[..., 0] >= h1) & (q[..., 0] <= h2) & (q[..., 1] >= s1) & (q[..., 1] <= s2)
+                                            & (q[..., 2] >= v1) & (q[..., 2] <= v2)).mean())
+
+    def find(self, img):
+        """Синий кружок пустого супера: цвет у него на всех картах один и тот же."""
+        h, w = img.shape[:2]
+        x1, x2, y1, y2 = int(self.SIDE[0] * w), int(self.SIDE[1] * w), int(self.SIDE[2] * h), int(self.SIDE[3] * h)
+        q = cv2.cvtColor(img[y1:y2, x1:x2], cv2.COLOR_BGR2HSV)
+        m = cv2.inRange(q, (102, 155, 132), (108, 192, 166))
+        r = self.R0 * w
+        k = max(3, int(r * 0.5)) | 1
+        n, _, S, C = cv2.connectedComponentsWithStats(cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8)))
+        for i in range(1, n):
+            if all(1.4 * r < v < 2.9 * r for v in S[i][2:4]) and S[i][4] > 0.45 * S[i][2] * S[i][3]:
+                self.pos = (x1 + S[i][0] + S[i][2] / 2, y1 + S[i][1] + S[i][3] / 2)
+                return True
+        return False
+
+    def look(self, img, now):
+        w = img.shape[1]
+        r = self.R0 * w
+        if self.pos is None:
+            if now - self.t < 0.3:
+                return
+            self.t = now
+            if not self.find(img):
+                return
+            fresh = True
+        else:
+            fresh = False
+        x, y = self.pos
+        q = self._hsv(img, x, y, 34 / 1920 * w)
+        if q is not None and q.shape[0] == q.shape[1]:   # только кольцо вокруг черепа: сам череп белый в обоих случаях
+            c = (q.shape[0] - 1) / 2
+            yy, xx = np.ogrid[:q.shape[0], :q.shape[1]]
+            d = np.hypot(xx - c, yy - c) * 1920 / w
+            q = q[(d > 21) & (d < 33)][None]
+        blue, orange = self._part(q, 101, 109, 150, 125, 200, 170), self._part(q, 18, 28, 190, 210)
+        self.sup = True if orange > 0.6 else False if blue > 0.6 else None
+        if fresh and self.sup is not False:      # нашли что-то похожее, но не кружок супера
+            self.pos = self.sup = None
+            return
+        if self.sup is not None:
+            self.t = now
+        elif now - self.t > 6:                  # кнопки давно не видно - может, окно изменилось: ищем заново
+            self.pos = None
+        g = self._hsv(img, x + 117 / 1920 * w, y + 102 / 1920 * w, r * 1.3)
+        green, grey = self._part(g, 55, 66, 200, 60), self._part(g, 0, 179, 0, 0, 60, 150)
+        self.gad = True if green > 0.3 else False if grey > 0.3 or green < 0.05 else None
+        p = self._hsv(img, x - 97 / 1920 * w, y + 99 / 1920 * w, r * 0.9)
+        self.hyp = self._part(p, 138, 158, 90, 215) > 0.3
 
 
 class Keys:
@@ -916,6 +986,58 @@ def bar_hidden(img, bar):
     return int(0.0058 * w)
 
 
+class Fakes:
+    """Ложные «враги»: нейросеть принимает за бойца кусок карты (красный забор, игрушку). Проверяем делом: стреляем несколько
+    секунд, а он стоит как вкопанный и здоровье не убывает - значит, это не враг. Место запоминаем и больше туда не бьём."""
+    WAIT, SHOTS, HOLD = 3.2, 7, 60.0
+
+    def __init__(self):
+        self.spots, self.cur = [], None
+
+    def is_fake(self, p, now, w):
+        self.spots = [s for s in self.spots if now < s[2]]
+        return any(math.hypot(p[0] - s[0], p[1] - s[1]) / w < 0.022 for s in self.spots)
+
+    @staticmethod
+    def save(img, box):
+        """Чистый кадр с призраком - на нём потом доучим нейросеть (не больше 40 штук)."""
+        try:
+            d = os.path.join(ROOT, "debug", "fakes")
+            os.makedirs(d, exist_ok=True)
+            if len(os.listdir(d)) < 40:
+                cv2.imwrite(os.path.join(d, time.strftime("%m%d_%H%M%S_") + "_".join(str(int(v)) for v in box) + ".jpg"), img)
+        except OSError:
+            pass
+
+    @staticmethod
+    def digits(img, box):
+        """Над полоской врага игра пишет белыми цифрами его здоровье. У забора цифр нет. (Подсказка: видно их не всегда.)"""
+        h, w = img.shape[:2]
+        bar = my_hp_bar(img, box, "red")
+        if not bar:
+            return False
+        x, y = bar[1]
+        c = img[max(0, int(y - 0.024 * h)):int(y + 0.002 * h), max(0, int(x - 0.002 * w)):int(x + 0.04 * w)]
+        return bool(c.size) and float((c.min(axis=2) > 200).mean()) > 0.04
+
+    def shot(self, p, hp, now, w, digits=True):
+        """Выстрелили по врагу в точке карты p с долей здоровья hp. -> True: только что поняли, что это не враг."""
+        c = self.cur
+        if c is None or now - c["last"] > 1.5 or math.hypot(p[0] - c["p"][0], p[1] - c["p"][1]) / w > 0.014 \
+                or (hp is not None and c["hp"] is not None and hp < c["hp"] - (0.08 if c["digits"] or digits else 0.2)):
+            self.cur = {"p": p, "hp": hp, "t": now, "last": now, "n": 1, "digits": digits}
+            return False
+        c["n"], c["last"], c["digits"] = c["n"] + 1, now, c["digits"] or digits
+        if c["hp"] is None:
+            c["hp"] = hp
+        k = 1.0 if c["digits"] else 0.45             # цифр над головой не видели ни разу - ждём меньше
+        if c["n"] >= self.SHOTS * k and now - c["t"] >= self.WAIT * k:
+            self.spots.append((*c["p"], now + (4.0 if c["digits"] else self.HOLD)))      # были цифры - может, настоящий, но за углом
+            self.cur = None
+            return True
+        return False
+
+
 class Foes:
     """Враги, их здоровье и выбранная цель. Помнит раненого, даже когда его полоску не видно: полоску короче 10% не
     разглядеть, и раньше враг с 200 HP считался почти здоровым - бот бросал его ради соседа."""
@@ -1141,6 +1263,7 @@ def main():
     movers = Movers()        # скорости врагов - для прыжка Эль Примо
     orbit = [1, 0.0]         # [сторона, до какого времени] - куда кружим вокруг врага
     kiting = chasing = finish = False # дальник: отходим от врага / подходим на выстрел
+    btn, box_wall, fakes = Buttons(), None, Fakes()
     ammo = [3.0, 0.0]        # [патронов по нашему счёту, когда считали] - для прицельной стрельбы
     probes = 0               # сколько пробных выстрелов было в этом матче (не больше двух)
     probe = None             # пробный выстрел сквозь непонятную преграду: (когда смотреть, цвет, здоровье врага, мир x, y)
@@ -1315,6 +1438,9 @@ def main():
             return out
         g_ = with_ghosts("enemy", enemies_conf, enemies)
         enemies, enemies_conf = enemies + g_, enemies_conf + g_
+        if fakes.spots:                          # тут уже стреляли и убедились: это забор, а не враг
+            enemies = [d for d in enemies if not fakes.is_fake(pilot.world(center(d)), now, w)]
+            enemies_conf = [d for d in enemies_conf if not fakes.is_fake(pilot.world(center(d)), now, w)]
         g_ = with_ghosts("box", boxes_conf, boxes)
         boxes, boxes_conf = boxes + g_, boxes_conf + g_
         prev_allies = [center(d) for d in allies]
@@ -1523,6 +1649,8 @@ def main():
         if battle_ok:
             battle_lost_since = now
         in_battle = battle_ok
+        if in_battle:
+            btn.look(img, now)
         nav_allow = now - last_any_det > 12
         if nav:
             nav.allow_back = nav_allow
@@ -1558,6 +1686,7 @@ def main():
             alarm = [0.0, None]
             critical = False
             lock, movers, following = None, Movers(), False
+            fakes = Fakes()
             ammo, probe, wall_since, probes = [3.0, now], None, None, 0
             guard, trail = BoxGuard(), []
             cubes = Cubes()
@@ -1653,6 +1782,9 @@ def main():
                     else:
                         keys.tap("space")
                     last["fire"] = now
+                    if not box and fakes.shot(pilot.world(center(d)), ehp_, now, w, fakes.digits(img, d[2:6])):
+                        fakes.save(img, d[2:6])
+                        log("Стреляю, а он стоит и здоровье не убывает - это не враг, а часть карты. Больше туда не бью")
                     return True
                 gx, gy = center(d)[0], (d[5] - 0.3 * (d[5] - d[3]) if box else center(d)[1] + fdy)      # точка на земле под целью
                 n = tiles_between(feet, (gx, gy), w)
@@ -1697,6 +1829,9 @@ def main():
                 keys.shoot(rect, mx + ux / ln * L, my + uy / ln * L)
                 ammo[:] = [have - 1.0, now]
                 last["fire"] = now
+                if not box and fakes.shot(pilot.world(center(d)), enemy_hp(d), now, w, fakes.digits(img, d[2:6])):
+                    fakes.save(img, d[2:6])
+                    log("Стреляю, а он стоит и здоровье не убывает - это не враг, а часть карты. Больше туда не бью")
                 return True
 
             if probe is not None and now > probe[0]:      # чем кончился пробный выстрел
@@ -1800,7 +1935,7 @@ def main():
                     wall_since = None if open_ else (wall_since or now)
                     sight = open_ or now - wall_since < 0.25
                 else:
-                    sight = tgt_dist < 0.08 or (cfg["through_walls"] and tgt_dist < R) or om.los(feet, (tx, ty + fdy))
+                    sight = tgt_dist < 0.045 or (cfg["through_walls"] and tgt_dist < R) or om.los(feet, (tx, ty + fdy))
                 keep = cfg["keep_dist"]
                 if keep > 0:                               # дальник: сколько блоков до БЛИЖНЕГО врага (бьём-то, может, другого)
                     near_n = min(tiles_between((mx, my), center(d), w) for d in enemies_ok)
@@ -1877,8 +2012,8 @@ def main():
                     else:              # мощный выстрел: не тратим на того, кого добьёт обычная атака
                         use_super = (tgt_dist <= cfg["super_max"] and (ehp is None or ehp >= cfg["blast_min_hp"])
                                      and sight)
-                    if use_super and now - last["super"] > cfg["super_every"]:
-                        if now - last["hyper"] > cfg["hyper_every"]:
+                    if use_super and btn.sup is not False and now - last["super"] > cfg["super_every"]:
+                        if now - last["hyper"] > cfg["hyper_every"] and btn.hyp is not False:
                             keys.tap("q"); last["hyper"] = now        # гиперзаряд - вместе с супером
                         ax_, ay_ = tx, ty + (0.35 * (tgt[5] - tgt[3]) if cfg["super_type"] == "jump" else 0.0)      # прыгаем на землю под ногами
                         tiles = cfg["super_lead"] if cfg["super_lead"] >= 0 else (2.0 if cfg["brawler"] == "el_primo" else 0.0)
@@ -1894,7 +2029,7 @@ def main():
                         keys.tap("e"); last["super"] = now
                         if tiles > 0 and cfg["super_type"] == "jump":
                             log(f"СУПЕР: враг {'бежит ' + format(math.hypot(*vel), '.1f') + ' блока/с, прыгаю дальше по его ходу' if vel else 'стоит (или ещё не ясно, куда идёт) - прыгаю прямо на него'}")
-                    if tgt_dist < cfg["gadget_range"] and now - last["gadget"] > cfg["gadget_every"]:
+                    if tgt_dist < cfg["gadget_range"] and btn.gad is not False and now - last["gadget"] > cfg["gadget_every"]:
                         keys.tap("f"); last["gadget"] = now
                 state += f" d={tgt_dist:.2f}" + (f" ehp={ehp:.2f}" if ehp is not None else "")
             elif (lock and now - lock[2] < 1.5 and not enemies_ok and not box_first and cfg["mode"] not in ("farm", "hide")
@@ -1965,6 +2100,13 @@ def main():
                     if firing and cfg["aim"] and (tiles_between((mx, my), (tx, ty), w) > cfg["shot_range"] or not line_box.feed(line_to(tgt, True)[0] == "clear", pilot.world((tx, ty)), now, w)):
                         firing, box_near, move = False, False, (dx, dy)      # стена на пути: не бьём её, а обходим
                         state += " за-стеной"
+                    if firing and not cfg["aim"] and not cfg["through_walls"] and tgt_dist >= 0.05 and not om.los(feet, (tx, ty + fdy)):
+                        box_wall = box_wall or now
+                        if now - box_wall < 4.0:               # дольше - видно, глаза ошиблись: пробуем бить
+                            firing, box_near, move = False, False, (dx, dy)
+                            state += " за-стеной"
+                    else:
+                        box_wall = None
                     if firing and now - last["fire"] > cfg["fire_every"]:
                         if fire_at(tgt, box=True):
                             goal.hits, goal.hit_t = goal.hits + 1, now
@@ -2100,7 +2242,7 @@ def main():
                 state = f"RETREAT hp={hp:.2f}" if hp is not None else "RETREAT"
                 if cfg["aim"] and not critical and active and enemies_conf and now - last["fire"] > cfg["fire_every"]:
                     fire_at(min(enemies_conf, key=dist_))      # отступаем, но огрызаемся
-                if cfg["super_type"] == "slow" and active and enemies_conf and now - last["super"] > cfg["super_every"]:
+                if cfg["super_type"] == "slow" and btn.sup is not False and active and enemies_conf and now - last["super"] > cfg["super_every"]:
                     ce = min(enemies_conf, key=dist_)          # догоняют - замедляем и уходим
                     if dist_(ce) < 0.24 and line_to(ce)[0] == "clear":
                         aim_at(rect, *center(ce))
@@ -2111,9 +2253,9 @@ def main():
                     if active and ce is not None:
                         cd = dist_(ce)
                         # враг достаёт нас - значит, лечения всё равно нет: отходим и стреляем (ходьбе это не мешает)
-                        if cd < R and now - last["fire"] > cfg["fire_every"]:
+                        if cd < R and now - last["fire"] > cfg["fire_every"] and (cfg["aim"] or cfg["through_walls"] or cd < 0.045 or om.los(feet, (center(ce)[0], center(ce)[1] + fdy))):
                             fire_at(ce)
-                        if cfg["super_type"] in ("jump", "charge") and cd < 0.2 and way is not None and now - last["super"] > cfg["super_every"]:
+                        if cfg["super_type"] in ("jump", "charge") and btn.sup is not False and cd < 0.2 and way is not None and now - last["super"] > cfg["super_every"]:
                             d_ = math.hypot(way[0] - feet[0], way[1] - feet[1])
                             if d_ / w > 0.12 and (cfg["super_type"] == "jump" or charge_ok(way[0] - feet[0], way[1] - feet[1], 0)):      # супер, если накопился, - чтобы отпрыгнуть
                                 aim_at(rect, *way)
@@ -2128,7 +2270,7 @@ def main():
             elif gas_min > cfg["gas_danger"] + cfg["gas_exit_margin"]:
                 escaping = False                   # отошли с запасом - можно снова к целям
             # --- щит (Гас): на себя, когда бьют или враг подошёл вплотную (щит ещё и отталкивает), иначе раненому союзнику
-            if cfg["super_type"] == "shield" and active and battle_ok and now - last["super"] > cfg["super_every"]:
+            if cfg["super_type"] == "shield" and btn.sup is not False and active and battle_ok and now - last["super"] > cfg["super_every"]:
                 e_d = min((dist_(d) for d in enemies_conf), default=9.0)
                 was = [v for t_, v in hp_hist if 0.5 < now - t_ <= 1.3]
                 hit = hp is not None and was and float(np.median(was)) - hp > 0.07
@@ -2143,7 +2285,7 @@ def main():
                             who = d
                             break
                 if who is not None:
-                    if now - last["hyper"] > cfg["hyper_every"]:
+                    if now - last["hyper"] > cfg["hyper_every"] and btn.hyp is not False:
                         keys.tap("q"); last["hyper"] = now
                     if who == "себе":
                         keys.super_self()                # просто нажатие на кнопку супера, без направления
@@ -2223,7 +2365,7 @@ def main():
                 last_act = now
             if active and not retreating and now - last_act > 2.5 and route_ang is None:
                 if box_track and now - box_track[2] < 2 and math.hypot(box_track[0] - mx, box_track[1] - my) / w < R:
-                    if now - last["fire"] > cfg["fire_every"]:
+                    if now - last["fire"] > cfg["fire_every"] and (cfg["through_walls"] or om.los(feet, (box_track[0], box_track[1] + fdy))):
                         keys.tap("space"); last["fire"] = now    # стоим у ящика - бьём его
                     route_ang = math.atan2(box_track[1] - my, box_track[0] - mx)
                 else:
